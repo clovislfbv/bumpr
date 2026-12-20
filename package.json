@@ -1,0 +1,36 @@
+{
+  "name": "bumpr",
+  "version": "0.1.0",
+  "description": "Agent local (Ollama) qui corrige les problèmes de dépendances de n'importe quel projet : failles, conflits, installations cassées, montées de version majeures",
+  "type": "module",
+  "bin": {
+    "bumpr": "./bin/bumpr.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "install.sh"
+  ],
+  "scripts": {
+    "start": "node bin/bumpr.js",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "dependencies",
+    "security",
+    "agent",
+    "ollama",
+    "qwen3",
+    "npm",
+    "pip",
+    "cargo",
+    "go",
+    "osv"
+  ],
+  "license": "MIT",
+  "private": false
+}
