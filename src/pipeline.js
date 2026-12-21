@@ -34,8 +34,39 @@ import { gt, isMajorBump, majorOf } from "./versions.js";
 const DEP_ERROR_RE =
   /ModuleNotFoundError|ImportError|No module named|Cannot find module|Module not found|ERR_MODULE_NOT_FOUND|ERESOLVE|peer dep|unable to resolve dependency|Could not resolve|No matching distribution|ResolutionImpossible|conflicting dependencies|version solving failed|failed to select a version|unresolved import|cannot find package|missing go\.sum entry|has no exported member|is not exported|AttributeError: module|DeprecationWarning|requires .*but|incompatible|could not find .* in registry|Your requirements could not be resolved|Could not find artifact|NU1\d{3}/i;
 
-export const looksDependencyRelated = (out) =>
-  DEP_ERROR_RE.test(String(out || ""));
+/** Modules locaux/relatifs absents sont des erreurs de source, pas des dépendances npm. */
+export function missingRelativeModules(output) {
+  const text = String(output || "");
+  const specs = [
+    ...text.matchAll(
+      /(?:Cannot find module|cannot find module|Module not found:.*?(?:Can't resolve|Can't resolve))\s*[('"`]*([^'"`\s()]+)[)'"`]*/gi,
+    ),
+  ].map((m) => m[1]);
+  return [
+    ...new Set(
+      specs.filter(
+        (s) =>
+          s.startsWith("./") ||
+          s.startsWith("../") ||
+          s.startsWith("~/") ||
+          s.startsWith("@/"),
+      ),
+    ),
+  ];
+}
+
+export const looksDependencyRelated = (out) => {
+  const text = String(out || "");
+  if (!DEP_ERROR_RE.test(text)) return false;
+  if (
+    missingRelativeModules(text).length &&
+    !/ERESOLVE|peer dep|Could not resolve|unable to resolve dependency|cannot find package|ERR_MODULE_NOT_FOUND|No module named/i.test(
+      text,
+    )
+  )
+    return false;
+  return true;
+};
 
 /** Symboles cités dans les lignes d'erreur (ex. « cannot import name 'Markup' » → Markup). */
 export function errorSymbols(output) {
@@ -288,6 +319,10 @@ export async function runBumpr({
       ]),
     ),
   });
+  // Conserver l'état initial pour les garde-fous. La réparation déterministe peut
+  // rendre une vérification verte sans changer les règles de non-régression :
+  // on compare toujours à l'état précédant toute modification de fichiers.
+  const initialBaseline = structuredClone(baseline);
 
   // ------------------------------------------------------------------------------- 3b. installation d'abord
   // Tant que l'installation échoue, aucune montée ne peut être vérifiée : on la répare avant tout le reste,
@@ -296,7 +331,19 @@ export async function runBumpr({
   const installBroken = new Set();
   const repairedEcos = [];
   for (const e of usable) {
-    if (baseline[e.where]?.install?.ok !== false) continue;
+    let installState = baseline[e.where]?.install;
+    if (installState?.ok === undefined) {
+      const hasBrokenVerification = Object.entries(
+        baseline[e.where] || {},
+      ).some(([name, result]) => name !== "install" && !result.ok);
+      if (!hasBrokenVerification) continue;
+      const installCheck = await ws.runChecks(e, ["install"]);
+      installState = Object.fromEntries(
+        installCheck.map((r) => [r.name, { ok: r.ok, output: r.output }]),
+      ).install;
+      baseline[e.where].install = installState;
+    }
+    if (installState?.ok !== false) continue;
     if (doctor || !e.repairInstall || cfg.repairInstall === false) {
       installBroken.add(e.where);
       continue;
@@ -624,8 +671,16 @@ export async function runBumpr({
   }));
   for (const p of upgradeProblems) {
     const target = p.fixVia?.package || p.package;
+    if (p.fixVia) {
+      p.fixVia = {
+        ...p.fixVia,
+        installed: await ws.installedVersion(p.eco, target),
+      };
+    }
     p.candidates = candidateVersions(
-      p.fixVia ? { ...p, installed: "" } : p,
+      p.fixVia
+        ? { ...p, installed: p.fixVia.installed || p.installed }
+        : p,
       await ws.versionsOf(p.eco, target),
     );
     if (p.fixVia)
@@ -1022,7 +1077,7 @@ export async function runBumpr({
     return evaluateGuards({
       before,
       after,
-      baseline,
+      baseline: initialBaseline,
       checkResults,
       remaining,
       repairTargets,

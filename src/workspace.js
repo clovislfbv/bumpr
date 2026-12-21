@@ -1,7 +1,7 @@
 // Outils de l'agent, confinés au projet. C'est la frontière de confiance (règles appliquées en code, pas en prompt) :
 // - aucun accès hors du projet ni aux fichiers secrets ; dépendances installées (node_modules, .venv…) en lecture seule ;
 // - tests, fichiers de verrouillage, CI et .git jamais modifiables à la main (versions : upgrade_package) ;
-// - montées de version uniquement vers des versions publiées (descente seulement en mode réparation) ;
+// - montées de version uniquement vers des versions publiées, sans descente ;
 // - commandes construites par l'adaptateur (jamais de shell arbitraire), tests lancés sans variables secrètes.
 import fs from "node:fs";
 import os from "node:os";
@@ -523,9 +523,9 @@ export class Workspace {
     const from = await this.installedVersion(eco, name);
     if (from && cleanVersion(from) === version)
       return `${name} est déjà en ${version} : rien à faire.`;
-    if (this.mode === "security" && from && !gt(version, from))
+    if (from && compareVersions(version, from) < 0)
       throw new ToolError(
-        `refusé : ${name} est en ${from}, seules les montées de version sont autorisées ici`,
+        `refusé : ${name} est en ${from}, les descentes de version ne sont pas autorisées`,
       );
     const r = await eco.upgrade(name, version);
     const ok = r.code === 0;
@@ -585,13 +585,9 @@ export class Workspace {
           `${name}@${version} n'existe pas. Dernières versions : ${stableVersions(published).slice(-10).join(", ")}`,
         );
       const from = await this.installedVersion(eco, name);
-      if (
-        this.mode === "security" &&
-        from &&
-        compareVersions(version, from) < 0
-      )
+      if (from && compareVersions(version, from) < 0)
         throw new ToolError(
-          `refusé : ${name} est en ${from}, seules les montées de version sont autorisées ici`,
+          `refusé : ${name} est en ${from}, les descentes de version ne sont pas autorisées`,
         );
       if (!from || cleanVersion(from) !== version)
         list.push({ name, version, from });

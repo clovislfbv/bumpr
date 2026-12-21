@@ -9,6 +9,7 @@ import { loadConfig, normalizeHost } from '../src/config.js';
 import { bumpGemfile, bumpGradle, bumpPom, bumpPyproject, bumpRequirement, detectEcosystems, parseNpmAudit } from '../src/ecosystems.js';
 import { diffSnapshots, evaluateGuards, findDangerous } from '../src/guard.js';
 import { extractJson } from '../src/llm.js';
+import { looksDependencyRelated, missingRelativeModules } from '../src/pipeline.js';
 import { osvFixedVersions } from '../src/registry.js';
 import { compareVersions, isMajorBump, isPrerelease, minFixFromRange, sortVersions } from '../src/versions.js';
 import { isTestPath, Workspace } from '../src/workspace.js';
@@ -148,6 +149,44 @@ test('garde-fous : motifs dangereux, tests modifiés, régressions', () => {
   assert.equal(g.checks.allowed_paths.ok, false);
   assert.match(g.checks.no_regression.detail, /\.:test/);
   assert.deepEqual(g.preexisting, ['.:build']);
+});
+
+test('correctif indirect : refuse une régression de version du paquet parent', () => {
+  const problems = [{
+    id: 'u1',
+    kind: 'vulnerability',
+    where: '.',
+    package: 'glob',
+    installed: '7.2.3',
+    direct: false,
+    fixAvailable: true,
+    fixVia: {
+      package: 'karma-jasmine',
+      version: '0.3.8',
+      installed: '5.1.0',
+    },
+    candidates: ['0.3.8'],
+  }];
+  const bad = validatePlan({
+    steps: [{
+      ecosystem: '.',
+      package: 'karma-jasmine',
+      action: 'upgrade',
+      target_version: '0.3.8',
+      reason: 'correctif',
+    }],
+  }, problems);
+  assert.ok(bad.some((e) => /n'est pas une montée depuis 5\.1\.0/.test(e)));
+  assert.equal(
+    fallbackPlan(problems).steps[0].action,
+    'escalate',
+  );
+});
+
+test('modules locaux absents : source préexistante, pas une erreur de dépendance', () => {
+  const output = "✘ [ERROR] TS2307: Cannot find module '../environments/environment' or its corresponding type declarations.";
+  assert.deepEqual(missingRelativeModules(output), ['../environments/environment']);
+  assert.equal(looksDependencyRelated(output), false);
 });
 
 test('plan : validation par le code et plan de secours', () => {

@@ -17,7 +17,7 @@ export const SECURITY_RULES = `Règles de sécurité NON NÉGOCIABLES :
 export function coderSystem({ ecoLabels, mode }) {
   const versionRule =
     mode === "repair"
-      ? "upgrade_package accepte toute version publiée (montée ou descente) pour résoudre un conflit."
+      ? "upgrade_package refuse les descentes de version : utilise uniquement des montées ou laisse la réparation déterministe gérer les conflits."
       : "upgrade_package refuse les descentes de version : on corrige vers le haut.";
   return `Tu es l'agent CODEUR de bumpr. Tu corriges des problèmes de dépendances dans un projet (${ecoLabels}), uniquement via les outils fournis.
 
@@ -26,6 +26,7 @@ Méthode :
 2. Si une version cible est indiquée et pas encore appliquée : upgrade_package. Si plusieurs paquets doivent bouger ensemble (famille comme @angular/*, @nestjs/*, ou un paquet et la dépendance paire qu'il exige — erreur ERESOLVE « peer … from … »), utilise UNE SEULE fois upgrade_packages avec toute la liste : les monter un par un échoue toujours.
    Si l'installation (install) échoue, c'est la PREMIÈRE chose à corriger : build et tests ne peuvent pas passer avant. Ne relance jamais un appel identique à un appel qui a échoué.
 3. run_checks. En cas d'échec, trouve la cause : message d'erreur, code concerné (search_code, read_file), versions disponibles (package_versions), notes de migration du paquet (package_docs).
+Si l'erreur est « Cannot find module ../... » ou « Cannot find module ../../... » pour un fichier source local absent, ne crée pas un fichier factice avec des valeurs devinées. Vérifie les modèles et exemples du dépôt ; si les valeurs de configuration ne sont pas récupérables, termine avec status "blocked" et indique le fichier/export manquant.
 4. Corrige avec edit_file (petits remplacements exacts, recopie le texte sans les numéros de ligne) ou write_file. Tu peux modifier le code et les manifestes (package.json, pyproject.toml, Cargo.toml…), jamais les fichiers de verrouillage ni les tests. ${versionRule}
 5. run_checks jusqu'au succès. Une vérification déjà en échec avant toute modification et sans lien avec ton problème peut rester en échec.
 
@@ -316,9 +317,11 @@ export async function runReact(
 export function candidateVersions(problem, published) {
   if (!published) return problem.minFix ? [problem.minFix] : [];
   const floor = problem.fixVia?.version || problem.minFix || null;
-  let list = stableVersions(published, problem.installed).filter(
+  const installed =
+    problem.fixVia?.installed || problem.installed || "";
+  let list = stableVersions(published, installed).filter(
     (v) =>
-      (!problem.installed || gt(v, problem.installed)) &&
+      (!installed || gt(v, installed)) &&
       (!floor || gte(v, floor)),
   );
   if (problem.kind === "outdated") list = list.slice(-3);
@@ -342,7 +345,11 @@ export function compactProblems(problems) {
       fix_available: p.fixAvailable,
       min_fix: p.minFix,
       fix_via: p.fixVia
-        ? { package: p.fixVia.package, version: p.fixVia.version }
+        ? {
+            package: p.fixVia.package,
+            version: p.fixVia.version,
+            installed: p.fixVia.installed || "",
+          }
         : null,
       candidate_versions: p.candidates,
     })),
@@ -463,6 +470,13 @@ export function validatePlan(plan, problems) {
         errors.push(
           `étape ${i} : ${pkg}@${target} est inférieure au correctif ${pkg}@${p.fixVia.version}`,
         );
+      else if (
+        p.fixVia.installed &&
+        !gt(target, p.fixVia.installed)
+      )
+        errors.push(
+          `étape ${i} : ${pkg}@${target} n'est pas une montée depuis ${p.fixVia.installed}`,
+        );
       else
         // une seule montée du parent couvre toutes les failles corrigées par ce même parent
         for (const q of problems)
@@ -510,7 +524,10 @@ export function fallbackPlan(problems) {
     let target = "";
     if (p.fixVia) {
       pkg = p.fixVia.package;
-      target = p.fixVia.version;
+      target =
+        p.fixVia.installed && !gt(p.fixVia.version, p.fixVia.installed)
+          ? ""
+          : p.fixVia.version;
     } else if (p.candidates.length)
       target = p.kind === "outdated" ? p.candidates.at(-1) : p.candidates[0];
     else if (p.minFix && p.fixAvailable) target = p.minFix;
