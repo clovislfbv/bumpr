@@ -337,10 +337,11 @@ export async function runBumpr({
         baseline[e.where] || {},
       ).some(([name, result]) => name !== "install" && !result.ok);
       if (!hasBrokenVerification) continue;
+      if (!e.checks().some((chk) => chk.name === "install")) continue;
       const installCheck = await ws.runChecks(e, ["install"]);
-      installState = Object.fromEntries(
-        installCheck.map((r) => [r.name, { ok: r.ok, output: r.output }]),
-      ).install;
+      const installResult = installCheck.find((r) => r.name === "install");
+      if (!installResult) continue;
+      installState = { ok: installResult.ok, output: installResult.output };
       baseline[e.where].install = installState;
     }
     if (installState?.ok !== false) continue;
@@ -541,7 +542,7 @@ export async function runBumpr({
     // installation déjà tentée sans succès (réparation déterministe) : on ne relance pas l'agent en boucle dessus
     if (installBroken.has(e.where) && e.repairInstall) continue;
     for (const [name, b] of Object.entries(baseline[e.where] || {})) {
-      if (b.ok) continue;
+      if (!b || b.ok) continue;
       if (
         ["install", "pip-check", "expo-deps"].includes(name) ||
         looksDependencyRelated(b.output) ||
@@ -683,8 +684,6 @@ export async function runBumpr({
         : p,
       await ws.versionsOf(p.eco, target),
     );
-    if (p.fixVia)
-      p.candidates = p.candidates.length ? p.candidates : [p.fixVia.version];
   }
   const hints = upgradeProblems.flatMap((p) =>
     memory.recall(p.eco.osv, p.package),

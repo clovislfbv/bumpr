@@ -315,7 +315,7 @@ export async function runReact(
 
 /** Versions candidates d'un problème : publiées, stables, au-dessus de l'installée et du correctif minimal. */
 export function candidateVersions(problem, published) {
-  if (!published) return problem.minFix ? [problem.minFix] : [];
+  if (!published) return [];
   const floor = problem.fixVia?.version || problem.minFix || null;
   const installed =
     problem.fixVia?.installed || problem.installed || "";
@@ -443,6 +443,18 @@ export function validatePlan(plan, problems) {
       );
       return;
     }
+    if (!p.candidates.length) {
+      errors.push(
+        `étape ${i} : aucune version publiée vérifiée pour ${pkg} ; escalade requise`,
+      );
+      return;
+    }
+    if (!p.candidates.includes(target)) {
+      errors.push(
+        `étape ${i} : ${pkg}@${target} n'est pas une version candidate ; choisir parmi ${p.candidates.join(", ")}`,
+      );
+      return;
+    }
     const via =
       p.fixVia &&
       p.fixVia.package.toLowerCase() === pkg.toLowerCase() &&
@@ -488,18 +500,6 @@ export function validatePlan(plan, problems) {
             covered.add(q.id);
       return;
     }
-    if (p.candidates.length && !p.candidates.includes(target)) {
-      errors.push(
-        `étape ${i} : ${pkg}@${target} n'est pas une version candidate ; choisir parmi ${p.candidates.join(", ")}`,
-      );
-      return;
-    }
-    if (!p.candidates.length && p.minFix && lt(target, p.minFix)) {
-      errors.push(
-        `étape ${i} : ${pkg}@${target} est inférieure à la version corrigée ${p.minFix}`,
-      );
-      return;
-    }
     covered.add(p.id);
   });
   const missing = problems
@@ -524,13 +524,9 @@ export function fallbackPlan(problems) {
     let target = "";
     if (p.fixVia) {
       pkg = p.fixVia.package;
-      target =
-        p.fixVia.installed && !gt(p.fixVia.version, p.fixVia.installed)
-          ? ""
-          : p.fixVia.version;
+      target = p.candidates[0] || "";
     } else if (p.candidates.length)
       target = p.kind === "outdated" ? p.candidates.at(-1) : p.candidates[0];
-    else if (p.minFix && p.fixAvailable) target = p.minFix;
     const k = keyOf(p.where, pkg);
     if (seen.has(k)) continue;
     seen.add(k);

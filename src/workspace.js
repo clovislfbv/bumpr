@@ -514,7 +514,11 @@ export class Workspace {
     if (!/^[\w][\w.+-]*$/.test(version))
       throw new ToolError(`version invalide : ${version}`);
     const published = await this.versionsOf(eco, name);
-    if (published && !published.some((v) => cleanVersion(v) === version)) {
+    if (!published)
+      throw new ToolError(
+        `impossible de vérifier ${name}@${version} : registre ${eco.osv} injoignable, montée non tentée`,
+      );
+    if (!published.some((v) => cleanVersion(v) === version)) {
       const stable = stableVersions(published).slice(-15);
       throw new ToolError(
         `${name}@${version} n'existe pas dans le registre. Dernières versions : ${stable.join(", ")}`,
@@ -580,7 +584,11 @@ export class Workspace {
       if (!/^[\w][\w.+-]*$/.test(version))
         throw new ToolError(`version invalide pour ${name} : ${version}`);
       const published = await this.versionsOf(eco, name);
-      if (published && !published.some((v) => cleanVersion(v) === version))
+      if (!published)
+        throw new ToolError(
+          `impossible de vérifier ${name}@${version} : registre ${eco.osv} injoignable, montée non tentée`,
+        );
+      if (!published.some((v) => cleanVersion(v) === version))
         throw new ToolError(
           `${name}@${version} n'existe pas. Dernières versions : ${stableVersions(published).slice(-10).join(", ")}`,
         );

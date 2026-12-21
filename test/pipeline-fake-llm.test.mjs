@@ -110,3 +110,15 @@ test('doctor : diagnostic sans modèle ni modification', async () => {
   // le test échoue au départ, mais sans signe de problème de dépendances : rien à corriger automatiquement
   assert.ok(['rien à corriger', 'diagnostic'].includes(res.status));
 });
+
+test('doctor : échec Gradle sans contrôle install ne fait pas planter le pipeline', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bumpr-gradle-'));
+  fs.writeFileSync(path.join(dir, 'settings.gradle'), 'rootProject.name = "demo"\n');
+  fs.writeFileSync(path.join(dir, 'build.gradle'), 'plugins {}\n');
+  const wrapper = path.join(dir, 'gradlew');
+  fs.writeFileSync(wrapper, '#!/bin/sh\nexit 1\n');
+  fs.chmodSync(wrapper, 0o755);
+  const cfg = loadConfig({ home: fs.mkdtempSync(path.join(os.tmpdir(), 'bumpr-home-')) });
+  const res = await runBumpr({ root: dir, cfg, doctor: true });
+  assert.ok(['diagnostic', 'rien à corriger'].includes(res.status));
+});

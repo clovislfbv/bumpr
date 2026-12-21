@@ -118,6 +118,24 @@ test('frontière de confiance : tests, verrous, secrets, sortie du projet', asyn
   assert.ok(isTestPath('pkg/foo_test.go') && isTestPath('src/__tests__/x.tsx') && isTestPath('tests/test_app.py') && !isTestPath('src/testing_utils.py'));
 });
 
+test('workspace : ne tente pas une montée sans versions du registre vérifiables', async () => {
+  const dir = tmp({ 'package.json': '{"name":"x","dependencies":{"x":"1.0.0"}}' });
+  const ecos = detectEcosystems(dir, loadConfig());
+  const ws = new Workspace(dir, ecos, loadConfig());
+  ws.versionsOf = async () => null;
+  await assert.rejects(
+    ws.upgrade_package({ package: 'x', version: '1.0.1', ecosystem: '.' }),
+    /registre npm injoignable, montée non tentée/,
+  );
+  await assert.rejects(
+    ws.upgrade_packages({
+      packages: 'x@1.0.1',
+      ecosystem: '.',
+    }),
+    /registre npm injoignable, montée non tentée/,
+  );
+});
+
 test('garde-fous : motifs dangereux, tests modifiés, régressions', () => {
   const before = new Map([
     ['src/a.py', 'import json\n'],
@@ -236,6 +254,47 @@ test('plan : validation par le code et plan de secours', () => {
   assert.ok(errors.some((e) => /non traités/.test(e)));
   assert.deepEqual(validatePlan(fallbackPlan(problems), problems), []);
   assert.deepEqual(candidateVersions({ installed: '4.17.15', minFix: '4.17.21' }, ['4.17.15', '4.17.20', '4.17.21', '5.0.0-rc.1']), ['4.17.21']);
+  assert.deepEqual(candidateVersions({ installed: '4.17.15', minFix: '4.17.21' }, null), []);
+});
+
+test('plan : escalade si le registre ne confirme aucune version corrective', () => {
+  const problem = {
+    id: 'u1',
+    where: '.',
+    package: 'cross-spawn',
+    installed: '7.0.6',
+    minFix: '7.1.1',
+    fixAvailable: true,
+    candidates: [],
+  };
+  const plan = fallbackPlan([problem]);
+  assert.equal(plan.steps[0].action, 'escalate');
+  assert.deepEqual(validatePlan(plan, [problem]), []);
+  assert.ok(
+    validatePlan(
+      {
+        steps: [
+          {
+            ecosystem: '.',
+            package: 'cross-spawn',
+            action: 'upgrade',
+            target_version: '7.1.1',
+          },
+        ],
+      },
+      [problem],
+    ).some((e) => /aucune version publiée vérifiée/.test(e)),
+  );
+
+  const parentProblem = {
+    ...problem,
+    package: 'zod',
+    fixVia: { package: 'expo', version: '58.1.4', installed: '58.0.19' },
+  };
+  const parentPlan = fallbackPlan([parentProblem]);
+  assert.equal(parentPlan.steps[0].package, 'expo');
+  assert.equal(parentPlan.steps[0].action, 'escalate');
+  assert.deepEqual(validatePlan(parentPlan, [parentProblem]), []);
 });
 
 test('CLI : commande unique, description libre, chemin', () => {
