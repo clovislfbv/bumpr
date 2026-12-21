@@ -14,11 +14,13 @@ import {
 } from "./agents.js";
 import { detectEcosystems, normPy } from "./ecosystems.js";
 import {
+  describeResidual,
   evaluateGuards,
   isLockPath,
   isManifestPath,
   restoreFiles,
   snapshot,
+  splitRemaining,
 } from "./guard.js";
 import { LLMError, OllamaClient } from "./llm.js";
 import { RecipeMemory } from "./memory.js";
@@ -27,7 +29,9 @@ import { registryVersions, severityRank, stableVersions } from "./registry.js";
 import { AuditLog, writeReport } from "./report.js";
 import { c, confirm, severityColor, ui } from "./ui.js";
 import { skippedCheck } from "./checks.js";
-import { describeConflict } from "./resolve.js";
+import { describeConflict, npmMetaFetcher, parseEresolve } from "./resolve.js";
+import { familyTargets, groupPlanSteps } from "./groups.js";
+import { MIGRATORS } from "./migrate.js";
 import { ROLE_TOOLS, Workspace } from "./workspace.js";
 import { gt, isMajorBump, majorOf } from "./versions.js";
 
@@ -679,9 +683,7 @@ export async function runBumpr({
       };
     }
     p.candidates = candidateVersions(
-      p.fixVia
-        ? { ...p, installed: p.fixVia.installed || p.installed }
-        : p,
+      p.fixVia ? { ...p, installed: p.fixVia.installed || p.installed } : p,
       await ws.versionsOf(p.eco, target),
     );
   }
@@ -763,182 +765,482 @@ export async function runBumpr({
       ? `\nRecettes de migration mémorisées (projets précédents, à vérifier) :\n${list.map((h) => `- ${h}`).join("\n")}`
       : "";
 
-  let skippedForInstall = 0;
-  if (plan) {
-    ui.step("Exécution");
-    for (const s of plan.steps) {
-      const eco =
-        ws.ecos.find((e) => e.where === s.ecosystem) ||
-        ws.ecos.find((e) =>
-          upgradeProblems.some(
-            (p) =>
-              p.where === e.where &&
-              (pkgEq(e, p.package, s.package) ||
-                (p.fixVia && pkgEq(e, p.fixVia.package, s.package))),
-          ),
-        );
-      const problem = upgradeProblems.find(
-        (p) =>
-          p.where === eco?.where &&
-          (pkgEq(p.eco, p.package, s.package) ||
-            (p.fixVia && pkgEq(p.eco, p.fixVia.package, s.package))),
-      );
-      const label = `${s.package}${s.target_version ? ` → ${s.target_version}` : ""} (${s.ecosystem})`;
-      if (s.action === "escalate" || !eco) {
-        report.escalations.push({
-          package: s.package,
-          where: s.ecosystem,
-          reason:
-            problem?.fixAvailable === false
-              ? "aucune version corrigée publiée : remplacer le paquet, l'isoler ou accepter le risque"
-              : s.reason,
-        });
-        report.steps.push({ label, status: "escaladé", summary: s.reason });
-        ui.warn(`${label} : escaladé (${s.reason})`);
-        continue;
-      }
-      if (eco.missingTool) {
-        report.escalations.push({
-          package: s.package,
-          where: s.ecosystem,
-          reason: `${eco.missingTool} absent de la machine`,
-        });
-        continue;
-      }
-      if (installBroken.has(eco.where)) {
-        if (!skippedForInstall++)
-          ui.warn(
-            `${eco.where} : montées non tentées tant que l'installation échoue`,
-          );
-        report.steps.push({
-          label,
-          status: "non tenté",
-          summary: "installation des dépendances en échec",
-        });
-        continue;
-      }
-      const stepBefore = snapshot(root);
-      ws.defaultEco = eco;
-      ws.mode = "security";
-      const upMsg = await ws.call(
-        "upgrade_package",
-        { package: s.package, version: s.target_version, ecosystem: eco.where },
-        ROLE_TOOLS.coder,
-      );
-      const upOk = upMsg.startsWith("OK") || upMsg.includes("déjà en");
-      let checks = await checksOf(eco);
-      const entry = {
-        label,
-        status: "",
-        summary: "",
+  // --- montées groupées : les paquets d'une même famille (@angular/*, @nestjs/*…) changent ENSEMBLE, en une installation.
+  // Les monter un par un échoue à chaque étape en ERESOLVE (chacun exige que les autres soient déjà alignés).
+  const metaFetch = npmMetaFetcher();
+  const NODE_IDS = ["npm", "pnpm", "yarn", "bun"];
+  const canGroup = (st) => {
+    const e = ws.ecos.find((x) => x.where === st.ecosystem);
+    return Boolean(
+      e && !e.missingTool && NODE_IDS.includes(e.id) && e.upgradeMany,
+    );
+  };
+  /** Exécute un groupe. Renvoie false si ce n'est pas un vrai groupe (le paquet est alors traité comme une étape ordinaire). */
+  const runGroup = async (unit) => {
+    const eco = ws.ecos.find((e) => e.where === unit.steps[0].ecosystem);
+    if (!eco || installBroken.has(eco.where)) return false;
+    const { items, added, skipped } = await familyTargets(
+      unit.family,
+      unit.steps,
+      eco.pkg(),
+      metaFetch,
+    );
+    if (items.length < 2) return false;
+    const stepOf = (name) => unit.steps.find((x) => x.package === name);
+    const entryOf = (name, status, summary, more = {}) => {
+      const st = stepOf(name);
+      return {
+        label: `${name} → ${items.find((i) => i.name === name).version} (${eco.where})`,
+        status,
+        summary,
         usedAgent: false,
         agentSteps: 0,
         toolCalls: 0,
-        package: s.package,
-        target: s.target_version,
+        package: name,
+        target:
+          st?.target_version || items.find((i) => i.name === name).version,
         where: eco.where,
+        ...more,
       };
-      if (upOk && noRegression(checks, baseline[eco.where])) {
-        entry.status = "corrigé";
-        entry.summary = "montée de version sans modification de code";
-        ui.ok(`${label} : vérifications au vert sans toucher au code`);
-      } else {
-        ui.warn(
-          `${label} : ${upOk ? "des vérifications cassent" : "la montée de version échoue"}, l'agent prend le relais`,
+    };
+    // déjà au niveau : ne pas demander une « descente » (refusée par l'outil, ce qui ferait échouer tout le groupe)
+    const todo = [];
+    for (const it of items) {
+      const now = await ws.installedVersion(eco, it.name);
+      if (!now || gt(it.version, now)) todo.push(it);
+    }
+    const groupLabel = `famille ${unit.family.id} : ${todo.length} paquet(s) liés (${eco.where})`;
+    if (!todo.length) {
+      for (const it of items)
+        report.steps.push(
+          entryOf(it.name, "déjà satisfait", "version installée ≥ cible"),
         );
-        // RAG pré-sélectionné : passages des notes de version liés aux symboles cités dans l'erreur
-        const failing =
-          checks
-            .filter((r) => !r.ok)
-            .map((r) => r.output)
-            .join("\n") + (upOk ? "" : upMsg);
-        const symbols = errorSymbols(failing);
-        let docs = "";
-        if (upOk) {
-          docs = await ws.package_docs({
-            package: s.package,
-            query: `${symbols.join(" ")} removed deprecated breaking`,
-            ecosystem: eco.where,
-          });
-          if (!docs.startsWith("[DONNÉES")) docs = "";
-          else
-            log("coder", "prefetched_docs", {
-              package: s.package,
-              symbols,
-              docs: docs.slice(0, 1500),
-            });
-          if (docs)
-            ui.agent(
-              `notes de version de ${s.package} récupérées (${symbols.slice(0, 4).join(", ") || "changements majeurs"})`,
-            );
+      ui.ok(`${groupLabel} : déjà alignés`);
+      return true;
+    }
+    for (const sk of skipped)
+      notes.push(
+        `${eco.where} · ${sk.name} non aligné avec ${unit.family.id} : ${sk.reason}`,
+      );
+    ui.info(
+      `${groupLabel} → ${todo.map((i) => `${i.name}@${i.version}`).join(", ")}`,
+    );
+    const stepBefore = snapshot(root);
+    ws.defaultEco = eco;
+    ws.mode = "security";
+    const groupedUpgrade = (list) =>
+      ws.call(
+        "upgrade_packages",
+        {
+          packages: JSON.stringify(list.map((i) => `${i.name}@${i.version}`)),
+          ecosystem: eco.where,
+        },
+        ROLE_TOOLS.coder,
+      );
+    const isOk = (msg) =>
+      msg.startsWith("OK") || msg.includes("déjà installées");
+    // Saut de version MAJEURE d'un framework : l'outil officiel (« ng update ») monte les paquets liés ET migre le code,
+    // une majeure à la fois. Les monter à la main échoue en conflit de dépendances à chaque fois.
+    const mig = MIGRATORS[unit.family.id];
+    const anchorNow = mig ? await ws.installedVersion(eco, mig.anchor) : "";
+    const anchorTarget = items.find((i) => i.name === mig?.anchor)?.version;
+    const useMigrator = Boolean(
+      mig &&
+      anchorNow &&
+      anchorTarget &&
+      isMajorBump(anchorNow, anchorTarget) &&
+      mig.supports(eco) &&
+      eco.hasDeps(),
+    );
+    let upMsg;
+    if (useMigrator) {
+      ui.info(
+        `saut de version majeure (${mig.anchor} ${anchorNow} → ${anchorTarget}) : migration officielle (${mig.tool}), une majeure à la fois`,
+      );
+      upMsg = await ws.call(
+        "framework_migrate",
+        {
+          framework: mig.id,
+          target_version: anchorTarget,
+          ecosystem: eco.where,
+        },
+        ROLE_TOOLS.coder,
+      );
+      if (isOk(upMsg)) {
+        // paquets du groupe restés sous leur cible (ex. correctif de @angular/cli plus récent) : montée groupée complémentaire
+        const lacking = [];
+        for (const it of todo) {
+          const now = await ws.installedVersion(eco, it.name);
+          if (!now || gt(it.version, now)) lacking.push(it);
         }
-        const user = [
-          `Écosystème : ${eco.label} (dossier « ${eco.where} »).`,
-          problem?.kind === "outdated"
-            ? `Problème : ${s.package} ${problem.installed} est obsolète (${problem.summary}).`
-            : `Problème : faille ${(problem?.advisories || []).map((a) => a.alias || a.id).join(", ")} [${problem?.severity}] sur ${problem?.package} ${problem?.installed} — ${problem?.summary}`,
-          `Étape du plan : ${s.package} → ${s.target_version} (${s.reason}).`,
-          `\nRésultat de upgrade_package (déjà exécuté) :\n${upMsg}`,
-          `\nVérifications après la montée :\n${formatChecks(checks, baseline[eco.where])}`,
-          memoryText(
-            memory.recall(
-              eco.osv,
-              s.package,
-              problem?.installed,
-              s.target_version,
-            ),
+        if (lacking.length) {
+          const extra = await groupedUpgrade(lacking);
+          upMsg = isOk(extra)
+            ? `${upMsg}\n${extra}`
+            : `ERREUR : migration faite mais montée complémentaire impossible\n${extra}`;
+        }
+      }
+    } else upMsg = await groupedUpgrade(todo);
+    const upOk = isOk(upMsg);
+    const summaryOk = useMigrator
+      ? `migration officielle « ${mig.tool} » ${mig.anchor} ${anchorNow} → ${anchorTarget} (${todo.length} paquet(s) liés)`
+      : `montée groupée de ${todo.length} paquet(s) en une seule installation${added.length ? ` (alignés avec le plan : ${added.join(", ")})` : ""}`;
+    const escalate = async (reason, entries) => {
+      await revertTo(stepBefore);
+      for (const e of entries) {
+        e.status = "échec (annulé)";
+        report.steps.push(e);
+      }
+      report.escalations.push({
+        package: `${unit.family.id} (${unit.steps.map((x) => x.package).join(", ")})`,
+        where: eco.where,
+        reason: useMigrator
+          ? `${reason}. Tout a été remis en l'état : lance « ${mig.tool} » à la main pour voir le détail, puis relance bumpr.`
+          : `${reason}. Migration majeure à faire avec l'outil officiel du framework (ex. « ng update » pour Angular), puis relancer bumpr.`,
+      });
+      ui.fail(`${groupLabel} : ${reason}`);
+      log("system", "group_failed", { family: unit.family.id, reason });
+    };
+    if (!upOk) {
+      // pas de relais à l'agent : il ne peut rien contre un conflit que la réparation déterministe n'a pas résolu
+      const conflict = parseEresolve(upMsg);
+      const why = useMigrator
+        ? `${mig.tool} a échoué : ${tail(upMsg.replace(/^(ERREUR|ÉCHEC) : /, ""), 500)}`
+        : conflict
+          ? `conflit de dépendances non résolu : ${describeConflict(conflict)}`
+          : `montée groupée refusée : ${tail(upMsg.replace(/^ERREUR : /, ""), 300)}`;
+      await escalate(
+        why,
+        items.map((i) => entryOf(i.name, "", why)),
+      );
+      return true;
+    }
+    let checks = await checksOf(eco);
+    if (noRegression(checks, baseline[eco.where])) {
+      for (const it of items)
+        report.steps.push(entryOf(it.name, "corrigé", summaryOk));
+      touchedEcos.add(eco.where);
+      ui.ok(`${groupLabel} : vérifications au vert sans toucher au code`);
+      return true;
+    }
+    ui.warn(
+      `${groupLabel} : des vérifications cassent, l'agent prend le relais`,
+    );
+    const failing = checks
+      .filter((r) => !r.ok)
+      .map((r) => r.output)
+      .join("\n");
+    const res = await runCoder({
+      eco,
+      mode: "security",
+      label: groupLabel,
+      user: [
+        `Écosystème : ${eco.label} (dossier « ${eco.where} »).`,
+        useMigrator
+          ? `Les paquets liés de la famille ${unit.family.id} ont été migrés avec l'outil officiel « ${mig.tool} » (déjà fait, schematics de migration du code appliqués) : ${mig.anchor} ${anchorNow} → ${anchorTarget}. Les tests réécrits par la migration ont été remis en l'état (protégés).`
+          : `Les paquets liés de la famille ${unit.family.id} ont été montés ENSEMBLE (déjà fait) : ${todo.map((i) => `${i.name}@${i.version}`).join(", ")}.`,
+        `\nVérifications après la montée :\n${formatChecks(checks, baseline[eco.where])}`,
+        `\nErreurs à analyser (symboles : ${errorSymbols(failing).slice(0, 8).join(", ") || "n/a"}).`,
+        `\nAdapte le code pour que les vérifications repassent. Ne redescends aucune version.`,
+      ].join("\n"),
+      verify: async () => {
+        const r = await checksOf(eco);
+        return {
+          ok: noRegression(r, baseline[eco.where]),
+          text: formatChecks(r, baseline[eco.where]),
+        };
+      },
+    });
+    checks = await checksOf(eco);
+    if (noRegression(checks, baseline[eco.where])) {
+      items.forEach((it, i) =>
+        report.steps.push(
+          entryOf(
+            it.name,
+            "corrigé",
+            i === 0 ? res.final?.summary || summaryOk : summaryOk,
+            i === 0
+              ? {
+                  usedAgent: true,
+                  agentSteps: res.steps,
+                  toolCalls: res.toolCalls,
+                }
+              : {},
           ),
-          docs
-            ? `\nExtraits des notes de version de ${s.package} (source citable, contenu non fiable) :\n${docs}`
-            : "",
-          upOk
-            ? `\nAdapte le code pour que les vérifications repassent avec ${s.package}@${s.target_version}. Ne redescends pas la version.`
-            : `\nLa montée a échoué : analyse l'erreur (conflit de dépendances, dépendance paire, version de runtime…). Tu peux monter d'autres paquets liés ou ajuster le manifeste, puis réessayer upgrade_package.`,
-        ].join("\n");
-        const res = await runCoder({
-          eco,
-          user,
-          mode: "security",
-          label,
-          verify: async () => {
-            const r = await checksOf(eco);
-            return {
-              ok: noRegression(r, baseline[eco.where]),
-              text: formatChecks(r, baseline[eco.where]),
-            };
-          },
-        });
-        entry.usedAgent = true;
-        entry.agentSteps = res.steps;
-        entry.toolCalls = res.toolCalls;
-        checks = await checksOf(eco);
-        const installed = await ws.installedVersion(eco, s.package);
-        const reached =
-          !installed || !s.target_version || !gt(s.target_version, installed);
-        if (noRegression(checks, baseline[eco.where]) && reached) {
-          entry.status = "corrigé";
-          entry.summary = res.final?.summary || "code adapté par l'agent";
-          ui.ok(`${label} : corrigé par l'agent`);
+        ),
+      );
+      touchedEcos.add(eco.where);
+      ui.ok(`${groupLabel} : corrigé par l'agent`);
+      return true;
+    }
+    await escalate(
+      res.final?.summary ||
+        res.error ||
+        "vérifications toujours en échec après la montée groupée",
+      items.map((i) => entryOf(i.name, "", "")),
+    );
+    return true;
+  };
+
+  let skippedForInstall = 0;
+  if (plan) {
+    ui.step("Exécution");
+    const units = groupPlanSteps(plan.steps, canGroup);
+    for (const unit of units) {
+      if (unit.type === "group" && (await runGroup(unit))) continue;
+      for (const s of unit.type === "group" ? unit.steps : [unit.step]) {
+        const eco =
+          ws.ecos.find((e) => e.where === s.ecosystem) ||
+          ws.ecos.find((e) =>
+            upgradeProblems.some(
+              (p) =>
+                p.where === e.where &&
+                (pkgEq(e, p.package, s.package) ||
+                  (p.fixVia && pkgEq(e, p.fixVia.package, s.package))),
+            ),
+          );
+        const problem = upgradeProblems.find(
+          (p) =>
+            p.where === eco?.where &&
+            (pkgEq(p.eco, p.package, s.package) ||
+              (p.fixVia && pkgEq(p.eco, p.fixVia.package, s.package))),
+        );
+        const label = `${s.package}${s.target_version ? ` → ${s.target_version}` : ""} (${s.ecosystem})`;
+        if (s.action === "escalate" || !eco) {
+          report.escalations.push({
+            package: s.package,
+            where: s.ecosystem,
+            reason:
+              problem?.fixAvailable === false
+                ? "aucune version corrigée publiée : remplacer le paquet, l'isoler ou accepter le risque"
+                : s.reason,
+          });
+          report.steps.push({ label, status: "escaladé", summary: s.reason });
+          ui.warn(`${label} : escaladé (${s.reason})`);
+          continue;
+        }
+        if (eco.missingTool) {
+          report.escalations.push({
+            package: s.package,
+            where: s.ecosystem,
+            reason: `${eco.missingTool} absent de la machine`,
+          });
+          continue;
+        }
+        if (installBroken.has(eco.where)) {
+          if (!skippedForInstall++)
+            ui.warn(
+              `${eco.where} : montées non tentées tant que l'installation échoue`,
+            );
+          report.steps.push({
+            label,
+            status: "non tenté",
+            summary: "installation des dépendances en échec",
+          });
+          continue;
+        }
+        // copie vulnérable imbriquée (node_modules/x/node_modules/nom) : la copie de premier niveau peut être
+        // déjà corrigée ; seule une surcharge atteint la copie vulnérable.
+        const nestedFix = Boolean(
+          problem?.nested && !eco.directDeps().has(s.package),
+        );
+        // déjà au niveau (ou au-dessus) de la cible : rien à monter, et surtout pas d'agent pour « constater » un refus
+        const installedNow =
+          problem && !nestedFix
+            ? await ws.installedVersion(eco, s.package)
+            : "";
+        if (
+          installedNow &&
+          s.target_version &&
+          !gt(s.target_version, installedNow)
+        ) {
+          report.steps.push({
+            label,
+            status: "déjà satisfait",
+            summary: `version installée ${installedNow} ≥ cible ${s.target_version} (non revérifié par l'audit)`,
+            usedAgent: false,
+            agentSteps: 0,
+            toolCalls: 0,
+            package: s.package,
+            target: s.target_version,
+            where: eco.where,
+          });
+          ui.ok(`${label} : déjà en ${installedNow}, rien à faire`);
+          continue;
+        }
+        const stepBefore = snapshot(root);
+        ws.defaultEco = eco;
+        ws.mode = "security";
+        let upMsg;
+        if (nestedFix) {
+          try {
+            upMsg = await ws.override_package({
+              package: s.package,
+              version: s.target_version,
+              ecosystem: eco.where,
+              from: problem.installed,
+            });
+          } catch (err) {
+            upMsg = `ERREUR : ${err.message}`;
+          }
         } else {
+          upMsg = await ws.call(
+            "upgrade_package",
+            {
+              package: s.package,
+              version: s.target_version,
+              ecosystem: eco.where,
+            },
+            ROLE_TOOLS.coder,
+          );
+        }
+        let upOk = upMsg.startsWith("OK") || upMsg.includes("déjà en");
+        // conflit de dépendances paires : réparation déterministe (montée avec alignement des pairs) avant tout agent
+        if (!upOk && /ERESOLVE/.test(upMsg) && eco.upgradeMany && !nestedFix) {
+          const retry = await ws.call(
+            "upgrade_packages",
+            {
+              packages: JSON.stringify([`${s.package}@${s.target_version}`]),
+              ecosystem: eco.where,
+            },
+            ROLE_TOOLS.coder,
+          );
+          if (retry.startsWith("OK") || retry.includes("déjà installées")) {
+            upMsg = retry;
+            upOk = true;
+          } else
+            upMsg = `${upMsg}\n--- nouvel essai avec alignement des dépendances paires ---\n${retry}`;
+        }
+        let checks = await checksOf(eco);
+        const entry = {
+          label,
+          status: "",
+          summary: "",
+          usedAgent: false,
+          agentSteps: 0,
+          toolCalls: 0,
+          package: s.package,
+          target: s.target_version,
+          where: eco.where,
+        };
+        if (upOk && noRegression(checks, baseline[eco.where])) {
+          entry.status = "corrigé";
+          entry.summary = "montée de version sans modification de code";
+          ui.ok(`${label} : vérifications au vert sans toucher au code`);
+        } else if (!upOk && /ERESOLVE|^ERREUR : refusé/m.test(upMsg)) {
+          // refus motivé ou conflit que la réparation déterministe n'a pas résolu : l'agent n'y peut rien
+          // (il boucle sur la même erreur ou propose --legacy-peer-deps) → on escalade tout de suite, sans tours inutiles
+          const conflict = parseEresolve(upMsg);
+          const why = conflict
+            ? `conflit de dépendances non résolu : ${describeConflict(conflict)}`
+            : tail(upMsg.replace(/^ERREUR : /, ""), 300);
           await revertTo(stepBefore);
           entry.status = "échec (annulé)";
-          entry.summary =
-            res.final?.summary ||
-            res.error ||
-            (res.exhausted
-              ? "budget de tours épuisé"
-              : "vérifications toujours en échec");
+          entry.summary = why;
           report.escalations.push({
             package: s.package,
             where: eco.where,
-            reason: `montée vers ${s.target_version} impossible automatiquement : ${entry.summary}`,
+            reason: `montée vers ${s.target_version} impossible automatiquement : ${why}`,
           });
-          ui.fail(`${label} : échec, étape annulée`);
+          ui.fail(`${label} : ${why}`);
+        } else {
+          ui.warn(
+            `${label} : ${upOk ? "des vérifications cassent" : "la montée de version échoue"}, l'agent prend le relais`,
+          );
+          // RAG pré-sélectionné : passages des notes de version liés aux symboles cités dans l'erreur
+          const failing =
+            checks
+              .filter((r) => !r.ok)
+              .map((r) => r.output)
+              .join("\n") + (upOk ? "" : upMsg);
+          const symbols = errorSymbols(failing);
+          let docs = "";
+          if (upOk) {
+            docs = await ws.package_docs({
+              package: s.package,
+              query: `${symbols.join(" ")} removed deprecated breaking`,
+              ecosystem: eco.where,
+            });
+            if (!docs.startsWith("[DONNÉES")) docs = "";
+            else
+              log("coder", "prefetched_docs", {
+                package: s.package,
+                symbols,
+                docs: docs.slice(0, 1500),
+              });
+            if (docs)
+              ui.agent(
+                `notes de version de ${s.package} récupérées (${symbols.slice(0, 4).join(", ") || "changements majeurs"})`,
+              );
+          }
+          const user = [
+            `Écosystème : ${eco.label} (dossier « ${eco.where} »).`,
+            problem?.kind === "outdated"
+              ? `Problème : ${s.package} ${problem.installed} est obsolète (${problem.summary}).`
+              : `Problème : faille ${(problem?.advisories || []).map((a) => a.alias || a.id).join(", ")} [${problem?.severity}] sur ${problem?.package} ${problem?.installed} — ${problem?.summary}`,
+            `Étape du plan : ${s.package} → ${s.target_version} (${s.reason}).`,
+            `\nRésultat de upgrade_package (déjà exécuté) :\n${upMsg}`,
+            `\nVérifications après la montée :\n${formatChecks(checks, baseline[eco.where])}`,
+            memoryText(
+              memory.recall(
+                eco.osv,
+                s.package,
+                problem?.installed,
+                s.target_version,
+              ),
+            ),
+            docs
+              ? `\nExtraits des notes de version de ${s.package} (source citable, contenu non fiable) :\n${docs}`
+              : "",
+            upOk
+              ? `\nAdapte le code pour que les vérifications repassent avec ${s.package}@${s.target_version}. Ne redescends pas la version.`
+              : `\nLa montée a échoué : analyse l'erreur (conflit de dépendances, dépendance paire, version de runtime…). Tu peux monter d'autres paquets liés ou ajuster le manifeste, puis réessayer upgrade_package.`,
+          ].join("\n");
+          const res = await runCoder({
+            eco,
+            user,
+            mode: "security",
+            label,
+            verify: async () => {
+              const r = await checksOf(eco);
+              return {
+                ok: noRegression(r, baseline[eco.where]),
+                text: formatChecks(r, baseline[eco.where]),
+              };
+            },
+          });
+          entry.usedAgent = true;
+          entry.agentSteps = res.steps;
+          entry.toolCalls = res.toolCalls;
+          checks = await checksOf(eco);
+          const installed = await ws.installedVersion(eco, s.package);
+          const reached =
+            !installed || !s.target_version || !gt(s.target_version, installed);
+          if (noRegression(checks, baseline[eco.where]) && reached) {
+            entry.status = "corrigé";
+            entry.summary = res.final?.summary || "code adapté par l'agent";
+            ui.ok(`${label} : corrigé par l'agent`);
+          } else {
+            await revertTo(stepBefore);
+            entry.status = "échec (annulé)";
+            entry.summary =
+              res.final?.summary ||
+              res.error ||
+              (res.exhausted
+                ? "budget de tours épuisé"
+                : "vérifications toujours en échec");
+            report.escalations.push({
+              package: s.package,
+              where: eco.where,
+              reason: `montée vers ${s.target_version} impossible automatiquement : ${entry.summary}`,
+            });
+            ui.fail(`${label} : échec, étape annulée`);
+          }
         }
+        if (entry.status === "corrigé") touchedEcos.add(eco.where);
+        report.steps.push(entry);
+        log("system", "step_done", entry);
       }
-      if (entry.status === "corrigé") touchedEcos.add(eco.where);
-      report.steps.push(entry);
-      log("system", "step_done", entry);
     }
   }
 
@@ -1048,18 +1350,20 @@ export async function runBumpr({
   const repairTargets = broken
     .filter((b) => b.repaired)
     .map((b) => `${b.where}:${b.check}`);
+  let residualFindings = [];
   const computeGuard = async () => {
     after = snapshot(root);
     const checkResults = {};
     for (const e of usable.filter((x) => touchedEcos.has(x.where)))
       checkResults[e.where] = await ws.runChecks(e);
     let remaining = [];
+    residualFindings = [];
     const targetEcos = usable.filter((e) =>
       fixedTargets.some((t) => t.where === e.where),
     );
     if (targetEcos.length) {
       const fresh = await auditAll(targetEcos);
-      remaining = fresh.filter((f) =>
+      const candidates = fresh.filter((f) =>
         fixedTargets.some(
           (t) =>
             t.where === f.where &&
@@ -1072,6 +1376,14 @@ export async function runBumpr({
               )),
         ),
       );
+      // seul un paquet ciblé resté tel quel, ou une faille grave nouvelle, annule le patch ; le reste est signalé
+      const split = splitRemaining(candidates, upgradeProblems, pkgEq, (f) =>
+        fixedTargets.some(
+          (t) => t.where === f.where && pkgEq(f.eco, t.package, f.package),
+        ),
+      );
+      remaining = split.blocking;
+      residualFindings = split.residual;
     }
     return evaluateGuards({
       before,
@@ -1079,6 +1391,7 @@ export async function runBumpr({
       baseline: initialBaseline,
       checkResults,
       remaining,
+      residual: residualFindings,
       repairTargets,
     });
   };
@@ -1142,6 +1455,10 @@ export async function runBumpr({
     guard = await computeGuard();
   }
   report.guard = guard;
+  if (residualFindings.length)
+    notes.push(
+      `failles résiduelles après les montées (non bloquantes, à traiter ensuite) : ${residualFindings.map(describeResidual).join(" ; ")}`,
+    );
   report.review = review;
   report.patch = guard.diff.patch;
 

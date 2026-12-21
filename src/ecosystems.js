@@ -398,30 +398,79 @@ class NodeEco extends Ecosystem {
    * Plusieurs paquets en une seule installation (indispensable pour les paquets liés, ex. @angular/*).
    * list : [{ name, version }]. En cas d'échec, package.json et le verrou sont remis en l'état.
    */
-  async upgradeMany(list) {
+  async upgradeMany(list, { meta, maxRounds = 4, onProgress = () => {} } = {}) {
     const pkg = this.pkg();
     const changes = list.map(({ name, version }) => {
       const section = DEP_SECTIONS.find((s) => pkg[s]?.[name] !== undefined);
       const prefix = section
         ? (String(pkg[section][name]).match(/^\s*([\^~])/)?.[1] ?? "")
         : "";
-      return { name, spec: `${prefix}${version}` };
+      // une version déjà préfixée (« ^1.2.3 », utilisée pour les surcharges) est conservée telle quelle
+      return {
+        name,
+        spec: /^[\^~]/.test(String(version)) ? version : `${prefix}${version}`,
+      };
     });
     const locks = this.saveLocks();
     const original = this.setManifestSpecs(changes);
-    const r = await this.run(this.checks()[0].argv);
-    const summary = changes.map((c) => `${c.name} → ${c.spec}`).join(", ");
+    const install = this.checks()[0].argv;
+    let r = await this.run(install);
+    // conflit de dépendances paires (typescript, zone.js, rxjs…) : on aligne ce qui manque,
+    // sans toucher aux cibles demandées et sans jamais redescendre une version
+    const extra = [];
+    if (r.code !== 0 && process.env.BUMPR_REPAIR_INSTALL !== "false") {
+      const fetchMeta = meta || npmMetaFetcher();
+      const asked = new Set(changes.map((c) => c.name));
+      const tried = new Map();
+      for (let round = 1; r.code !== 0 && round <= maxRounds; round++) {
+        const conflict = parseEresolve(r.output);
+        if (!conflict) break;
+        const current = this.pkg();
+        const proposals = await proposeFix(conflict, {
+          pkg: current,
+          meta: fetchMeta,
+        });
+        const fresh = proposals.filter((p) => {
+          if (asked.has(p.name) || tried.get(p.name) === p.spec) return false;
+          const section = DEP_SECTIONS.find(
+            (s) => current[s]?.[p.name] !== undefined,
+          );
+          const now = section ? cleanVersion(current[section][p.name]) : "";
+          return !now || compareVersions(cleanVersion(p.spec), now) >= 0;
+        });
+        if (!fresh.length) break;
+        for (const p of fresh) {
+          tried.set(p.name, p.spec);
+          extra.push(p);
+          onProgress(`${p.name} → ${p.spec} (${p.reason})`);
+        }
+        this.setManifestSpecs(fresh);
+        r = await this.run(install);
+      }
+    }
+    const all = [
+      ...changes,
+      ...extra.map(({ name, spec }) => ({ name, spec })),
+    ];
+    const summary = all.map((c) => `${c.name} → ${c.spec}`).join(", ");
     if (r.code !== 0) {
       this.restoreManifest(original, locks);
       return {
         ...r,
+        conflict: parseEresolve(r.output),
         output: `montée groupée annulée (package.json et verrou remis en l'état) : ${summary}\n${r.output}`,
       };
     }
     return {
       ...r,
+      extra,
       output: `montée groupée en une seule installation : ${summary}\n${r.output}`,
     };
+  }
+
+  /** Contenu de package-lock.json (npm seulement), pour examiner les plages exigées par les parents. */
+  lockData() {
+    return this.pm === "npm" ? readJson(this.file("package-lock.json")) : null;
   }
 
   /**
@@ -670,7 +719,16 @@ export function parseNpmAudit(data, lock) {
   for (const [name, v] of Object.entries(data.vulnerabilities || {})) {
     const advisories = (v.via || []).filter((x) => typeof x === "object");
     if (!advisories.length) continue; // simple conséquence d'une autre faille : corrigée avec elle
-    const installed = lock?.packages?.[`node_modules/${name}`]?.version || "";
+    // `nodes` : emplacements des copies vulnérables. La copie de premier niveau peut déjà être corrigée
+    // alors qu'une copie imbriquée (node_modules/x/node_modules/name) ne l'est pas : c'est CELLE-LÀ qu'il faut suivre.
+    const top = `node_modules/${name}`;
+    const nodes = Array.isArray(v.nodes) ? v.nodes : [];
+    const nodeVersions = nodes
+      .map((n) => lock?.packages?.[n]?.version)
+      .filter(Boolean)
+      .sort(compareVersions);
+    const nested = nodes.length > 0 && !nodes.includes(top);
+    const installed = nodeVersions[0] || lock?.packages?.[top]?.version || "";
     const minFix =
       advisories
         .map((a) => minFixFromRange({ vulnerable: a.range }, installed))
@@ -678,34 +736,34 @@ export function parseNpmAudit(data, lock) {
         .sort(compareVersions)
         .pop() || null;
     const fix = v.fixAvailable;
-    findings.push(
-      makeFinding({
-        ecosystem: "npm",
-        package: name,
-        installed,
-        direct: v.isDirect,
-        severity: v.severity,
-        advisories: advisories.map((a) => ({
-          id: String(a.url || a.source)
-            .split("/")
-            .pop(),
-          severity: a.severity,
-          summary: a.title,
-          range: a.range,
-        })),
-        minFix,
-        fixAvailable: fix !== false,
-        fixVia:
-          fix && typeof fix === "object"
-            ? {
-                package: fix.name,
-                version: fix.version,
-                major: Boolean(fix.isSemVerMajor),
-              }
-            : null,
-        source: "npm audit",
-      }),
-    );
+    const finding = makeFinding({
+      ecosystem: "npm",
+      package: name,
+      installed,
+      direct: v.isDirect,
+      severity: v.severity,
+      advisories: advisories.map((a) => ({
+        id: String(a.url || a.source)
+          .split("/")
+          .pop(),
+        severity: a.severity,
+        summary: a.title,
+        range: a.range,
+      })),
+      minFix,
+      fixAvailable: fix !== false,
+      fixVia:
+        fix && typeof fix === "object"
+          ? {
+              package: fix.name,
+              version: fix.version,
+              major: Boolean(fix.isSemVerMajor),
+            }
+          : null,
+      source: "npm audit",
+    });
+    // copie vulnérable imbriquée : un « npm install nom@version » ne la touche pas, il faut une surcharge
+    findings.push({ ...finding, nested });
   }
   return findings;
 }

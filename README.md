@@ -68,6 +68,16 @@ If `install` fails initially, bumpr tries to repair it **before anything else**,
 
 Disable this feature entirely with `BUMPR_REPAIR_INSTALL=false`.
 
+### Grouped upgrades, nested copies, and unresolvable conflicts
+
+- **Related packages move together.** Plan steps that belong to the same family (`@angular/*`, `@nestjs/*`, `nx`, `react`…) are executed as **one installation**, not one by one (which fails with `ERESOLVE` at every step). Other declared members of the family (e.g. `@angular/forms`, `@angular-devkit/build-angular`) are aligned on the same minor version, never downgraded. If the install still hits a peer conflict (`typescript`, `zone.js`…), the same deterministic repair as above runs *inside* the grouped upgrade. If it fails, `package.json` and the lockfile are restored.
+- **Major framework jumps use the official migration tool.** If a family's anchor package (`@angular/core`) moves to a new major version, bumpr runs `ng update` instead of bumping packages by hand, **one major at a time** (19 → 20 → 21 → 22, as Angular requires), then adds a grouped upgrade for any package still below its target. A peer-dependency failure is retried once with `--force`; the project's own checks then decide. The commands are built from a whitelist in `src/migrate.js` (never from the model or the project), run without a shell, and `ng update` migrates the code too. The coder agent can call the same thing through the `framework_migrate` tool. Test files rewritten by a migration are put back as they were (tests stay protected), and on failure everything is restored and reinstalled.
+- **No LLM turns wasted on a conflict nobody can solve.** When the deterministic upgrade is refused or ends in an unresolved `ERESOLVE`, the step is escalated immediately with the readable conflict (“X@1 requires Y@^2, but Z is installed”) instead of letting the coder loop on the same error.
+- **Already fixed targets are skipped.** A step whose target is not above the installed version is reported as “déjà satisfait” instead of running an agent.
+- **Nested vulnerable copies.** `npm audit` reports where each vulnerable copy lives. If only a nested copy (`node_modules/x/node_modules/pkg`) is vulnerable, bumpr tracks *that* version and fixes it with a `^` override, so the top-level copy is never downgraded.
+- **Overrides must be accepted by the parents.** An override is refused when a package in the lockfile requires a range that excludes the new version (e.g. `vite@7` under `@angular/build@19` requiring `^6`). Upgrade the parent family first.
+- **Smallest fix in the installed major.** When the advisories are fixed by a published version of the same major, it is preferred over the major jump suggested by `npm audit`. A fix that would require a downgrade is escalated.
+
 Other guardrails: builds and tests are not run if installation fails; a step is never marked “successful” while installation is failing; plans that propose a downgrade or the vulnerable package's parent version are rejected; the agent has `upgrade_packages` for upgrading related packages in a single installation and cannot repeat a call that just failed. Package downgrades are not allowed.
 
 ## Workflow
@@ -77,7 +87,7 @@ Other guardrails: builds and tests are not run if installation fails; a step is 
 3. **Safe fixes** (`npm audit fix`), reverted if they break a check.
 4. **Plan**: the LLM produces typed JSON, which is validated in code (published candidate versions, complete coverage, escalation only when no fix is available). The LLM can replan at most twice; otherwise bumpr uses a deterministic plan.
 5. **Execute each step**: the version upgrade is attempted deterministically first. If a check fails, the **coder agent** (ReAct, bounded to 20 turns) takes over. It receives the error, saved recipes, and **preselected release notes** (installed CHANGELOG, or the package's GitHub repository). A step is only accepted as complete if the checks actually pass. On failure, the step is reverted and escalated.
-6. **Guardrails**: no regressions, unchanged tests (fingerprint), allowed paths, dangerous patterns in code and manifests, and targeted vulnerabilities actually fixed. Then the **read-only reviewer** checks the patch; its comments go back to the coder, for at most two rounds.
+6. **Guardrails**: no regressions, unchanged tests (fingerprint), allowed paths, dangerous patterns in code and manifests (only *newly added* ones: code merely moved or re-indented by a migration is ignored, and a new hard-coded URL in code is a non-blocking warning), and targeted vulnerabilities actually fixed (only a targeted package left untouched, or a new serious vulnerability, blocks; indirect leftovers that are shrinking, e.g. `tar 6.2.1 → 7.5.24 (34 → 28 advisories)`, are listed in the report's Notes without cancelling the patch). Then the **read-only reviewer** checks the patch; its comments go back to the coder, for at most two rounds.
 7. **Human decision** (`Y/n`, `--yes`, `--dry-run`). Rejecting the patch restores all changes.
 8. **Memory**: validated migrations become reusable recipes (`~/.bumpr/memory.json`, `bumpr memory`).
 
@@ -111,7 +121,7 @@ Each run writes to `~/.bumpr/runs/<project>-<date>/`:
 ## Development
 
 ```bash
-npm test     # 13 tests without an LLM or network, including a full run with a simulated LLM
+npm test     # 61 tests without an LLM or network, including a full run with a simulated LLM
 ```
 
 `src/`: `cli.js` (command), `pipeline.js` (orchestration), `agents.js` (prompts, ReAct, plan, reviewer), `ecosystems.js` (adapters), `workspace.js` (restricted tools), `guard.js` (guardrails, diff, rollback), `registry.js` (registries, OSV, release notes), `llm.js` (Ollama client), `memory.js`, `report.js`.

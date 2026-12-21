@@ -291,7 +291,7 @@ test("plan : refuse la version du paquet parent et les descentes, une montée du
       package: "glob",
       installed: "7.2.3",
       minFix: "13.0.7",
-      candidates: [],
+      candidates: ["13.0.7"],
     },
   ];
   const bad = validatePlan(

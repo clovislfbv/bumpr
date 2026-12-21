@@ -3,7 +3,14 @@
 import { extractJson, LLMError } from "./llm.js";
 import { stableVersions } from "./registry.js";
 import { toolSchemas } from "./workspace.js";
-import { cleanVersion, compareVersions, gt, gte, lt } from "./versions.js";
+import {
+  cleanVersion,
+  compareVersions,
+  gt,
+  gte,
+  isMajorBump,
+  lt,
+} from "./versions.js";
 
 // =============================================================================================== prompts
 
@@ -24,6 +31,7 @@ export function coderSystem({ ecoLabels, mode }) {
 Méthode :
 1. Lis le problème et l'état des vérifications donnés ci-dessous.
 2. Si une version cible est indiquée et pas encore appliquée : upgrade_package. Si plusieurs paquets doivent bouger ensemble (famille comme @angular/*, @nestjs/*, ou un paquet et la dépendance paire qu'il exige — erreur ERESOLVE « peer … from … »), utilise UNE SEULE fois upgrade_packages avec toute la liste : les monter un par un échoue toujours.
+   Saut de version MAJEURE d'un framework (ex. @angular/* 19 → 22) : utilise framework_migrate (framework "angular" = « ng update », une majeure à la fois, qui monte les paquets liés ET migre le code) au lieu de upgrade_packages, qui échouerait en conflit de dépendances. Appelle-la une seule fois ; en cas d'échec tout est remis en l'état, ne la relance pas à l'identique. Les fichiers de tests qu'elle réécrit sont remis tels quels : adapte le CODE de l'application, jamais les tests.
    Si l'installation (install) échoue, c'est la PREMIÈRE chose à corriger : build et tests ne peuvent pas passer avant. Ne relance jamais un appel identique à un appel qui a échoué.
 3. run_checks. En cas d'échec, trouve la cause : message d'erreur, code concerné (search_code, read_file), versions disponibles (package_versions), notes de migration du paquet (package_docs).
 Si l'erreur est « Cannot find module ../... » ou « Cannot find module ../../... » pour un fichier source local absent, ne crée pas un fichier factice avec des valeurs devinées. Vérifie les modèles et exemples du dépôt ; si les valeurs de configuration ne sont pas récupérables, termine avec status "blocked" et indique le fichier/export manquant.
@@ -134,6 +142,7 @@ const shortArgs = (args) =>
 const MUTATING_TOOLS = new Set([
   "upgrade_package",
   "upgrade_packages",
+  "framework_migrate",
   "edit_file",
   "write_file",
 ]);
@@ -317,13 +326,28 @@ export async function runReact(
 export function candidateVersions(problem, published) {
   if (!published) return [];
   const floor = problem.fixVia?.version || problem.minFix || null;
-  const installed =
-    problem.fixVia?.installed || problem.installed || "";
+  const installed = problem.fixVia?.installed || problem.installed || "";
   let list = stableVersions(published, installed).filter(
-    (v) =>
-      (!installed || gt(v, installed)) &&
-      (!floor || gte(v, floor)),
+    (v) => (!installed || gt(v, installed)) && (!floor || gte(v, floor)),
   );
+  // Un correctif existe dans la majeure installée : on le préfère au saut de version majeure que propose
+  // « npm audit » (fixAvailable). Une migration majeure n'est retenue que si rien d'autre ne corrige la faille.
+  const viaParent =
+    problem.fixVia && problem.fixVia.package !== problem.package;
+  if (
+    !viaParent &&
+    problem.kind !== "outdated" &&
+    problem.minFix &&
+    installed
+  ) {
+    const sameMajor = stableVersions(published, installed).filter(
+      (v) =>
+        gt(v, installed) &&
+        gte(v, problem.minFix) &&
+        !isMajorBump(installed, v),
+    );
+    if (sameMajor.length) list = sameMajor;
+  }
   if (problem.kind === "outdated") list = list.slice(-3);
   return list
     .slice(0, 8)
@@ -443,18 +467,6 @@ export function validatePlan(plan, problems) {
       );
       return;
     }
-    if (!p.candidates.length) {
-      errors.push(
-        `étape ${i} : aucune version publiée vérifiée pour ${pkg} ; escalade requise`,
-      );
-      return;
-    }
-    if (!p.candidates.includes(target)) {
-      errors.push(
-        `étape ${i} : ${pkg}@${target} n'est pas une version candidate ; choisir parmi ${p.candidates.join(", ")}`,
-      );
-      return;
-    }
     const via =
       p.fixVia &&
       p.fixVia.package.toLowerCase() === pkg.toLowerCase() &&
@@ -470,10 +482,23 @@ export function validatePlan(plan, problems) {
       );
       return;
     }
-    // jamais de descente de version pour une faille ou une obsolescence
+    // jamais de descente de version pour une faille ou une obsolescence (vérifié avant les candidats :
+    // c'est le motif de refus le plus parlant)
     if (!via && p.installed && target && !gt(target, p.installed)) {
       errors.push(
         `étape ${i} : ${pkg}@${target} n'est pas une montée (installé : ${p.installed})`,
+      );
+      return;
+    }
+    if (!p.candidates.length) {
+      errors.push(
+        `étape ${i} : aucune version publiée vérifiée pour ${pkg} ; escalade requise`,
+      );
+      return;
+    }
+    if (!p.candidates.includes(target)) {
+      errors.push(
+        `étape ${i} : ${pkg}@${target} n'est pas une version candidate ; choisir parmi ${p.candidates.join(", ")}`,
       );
       return;
     }
@@ -482,10 +507,7 @@ export function validatePlan(plan, problems) {
         errors.push(
           `étape ${i} : ${pkg}@${target} est inférieure au correctif ${pkg}@${p.fixVia.version}`,
         );
-      else if (
-        p.fixVia.installed &&
-        !gt(target, p.fixVia.installed)
-      )
+      else if (p.fixVia.installed && !gt(target, p.fixVia.installed))
         errors.push(
           `étape ${i} : ${pkg}@${target} n'est pas une montée depuis ${p.fixVia.installed}`,
         );
@@ -527,6 +549,9 @@ export function fallbackPlan(problems) {
       target = p.candidates[0] || "";
     } else if (p.candidates.length)
       target = p.kind === "outdated" ? p.candidates.at(-1) : p.candidates[0];
+    // jamais de descente : un « correctif » inférieur à la version installée (ex. karma-jasmine 5.1.0 → 0.3.8) se décide à la main
+    const base = p.fixVia ? p.fixVia.installed : p.installed;
+    if (target && base && !gt(target, base)) target = "";
     const k = keyOf(p.where, pkg);
     if (seen.has(k)) continue;
     seen.add(k);

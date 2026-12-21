@@ -7,6 +7,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { IGNORED_DIRS, normPy } from "./ecosystems.js";
+import { incompatibleParents } from "./groups.js";
+import { restoreFiles, restoreMatching, snapshot } from "./guard.js";
+import { MIGRATORS, runMigration } from "./migrate.js";
 import {
   registryVersions,
   remoteChangelogs,
@@ -159,6 +162,30 @@ export const TOOL_SPECS = {
         },
       },
       required: ["packages"],
+    },
+  },
+  framework_migrate: {
+    description:
+      "Migration OFFICIELLE d'un framework vers une version majeure supérieure (Angular : « ng update », une majeure à la fois). Monte les paquets liés ET migre le code. À préférer à upgrade_packages pour un saut de version majeure d'un framework (les monter à la main échoue en conflit de dépendances). N'appelle-la qu'une fois : en cas d'échec tout est remis en l'état. Les fichiers de tests modifiés par la migration sont remis tels quels (les tests sont protégés).",
+    parameters: {
+      type: "object",
+      properties: {
+        framework: {
+          type: "string",
+          description: 'framework à migrer, ex. "angular"',
+        },
+        target_version: {
+          type: "string",
+          description:
+            "majeure (« 22 ») ou version complète (« 22.3.4 ») à atteindre pour le paquet de référence (@angular/core)",
+        },
+        ecosystem: {
+          type: "string",
+          description:
+            "dossier ou id de l'écosystème si le projet en a plusieurs",
+        },
+      },
+      required: ["framework", "target_version"],
     },
   },
   package_versions: {
@@ -635,6 +662,150 @@ export class Workspace {
       });
     }
     return `${ok ? "OK" : "ÉCHEC"} : montée groupée de ${list.length} paquet(s) (${eco.label}) : ${list.map((p) => `${p.name} ${p.from || "?"} -> ${p.version}`).join(", ")}.\n${this.trunc(r.output, "tail")}${ok ? "\nLance run_checks pour vérifier." : ""}`;
+  }
+
+  /**
+   * Surcharge (« overrides ») d'une dépendance indirecte, y compris une copie IMBRIQUÉE que « npm install nom@version »
+   * ne touche pas. Réservé à l'orchestrateur (absent de TOOL_SPECS : l'agent ne peut pas l'appeler).
+   * Refus si un paquet parent exige une plage qui n'accepte pas la version : forcer l'installation casserait
+   * le build (cas d'un « vite » 6 → 7 sous @angular/build 19) ; il faut alors monter le parent d'abord.
+   */
+  async override_package({ package: name, version, ecosystem, from = "" }) {
+    const eco = this.eco(ecosystem);
+    if (eco.missingTool)
+      throw new ToolError(
+        `« ${eco.missingTool} » n'est pas installé sur cette machine`,
+      );
+    if (!eco.lockData || !eco.upgradeMany)
+      throw new ToolError(`surcharge non gérée pour ${eco.label}`);
+    version = cleanVersion(version);
+    if (!eco.nameRe.test(name) || !/^[\w][\w.+-]*$/.test(version))
+      throw new ToolError(`paquet ou version invalide : ${name}@${version}`);
+    const published = await this.versionsOf(eco, name);
+    if (!published?.some((v) => cleanVersion(v) === version))
+      throw new ToolError(
+        `${name}@${version} introuvable dans le registre : surcharge non tentée`,
+      );
+    if (from && compareVersions(version, from) < 0)
+      throw new ToolError(
+        `refusé : ${name} est en ${from}, les descentes de version ne sont pas autorisées`,
+      );
+    const blockers = incompatibleParents(eco.lockData(), name, version);
+    if (blockers.length)
+      throw new ToolError(
+        `refusé : forcer ${name}@${version} est hors des plages exigées par ${blockers.slice(0, 4).join(" ; ")}` +
+          `${blockers.length > 4 ? ` (+${blockers.length - 4})` : ""}. ` +
+          `Monte d'abord le paquet parent (montée groupée de sa famille), puis relance bumpr.`,
+      );
+    const r = await eco.upgradeMany([{ name, version: `^${version}` }]);
+    const ok = r.code === 0;
+    this.upgrades.push({
+      ecosystem: eco.where,
+      package: name,
+      from,
+      to: version,
+      ok,
+    });
+    this.log("tool", "override", {
+      ecosystem: eco.where,
+      package: name,
+      from,
+      to: version,
+      ok,
+    });
+    return `${ok ? "OK" : "ÉCHEC"} : surcharge ${name} ^${version} (${eco.label}).\n${this.trunc(r.output, "tail")}`;
+  }
+
+  /**
+   * Migration officielle d'un framework (« ng update » pour Angular), une majeure à la fois.
+   * Les commandes viennent d'une liste blanche (migrate.js) : ni le modèle ni le projet n'en fournissent.
+   * Les tests réécrits par la migration sont remis en l'état ; en cas d'échec tout est restauré et réinstallé.
+   */
+  async framework_migrate({ framework, target_version, ecosystem }) {
+    const eco = this.eco(ecosystem);
+    if (eco.missingTool)
+      throw new ToolError(
+        `« ${eco.missingTool} » n'est pas installé sur cette machine`,
+      );
+    const mig =
+      MIGRATORS[
+        String(framework || "")
+          .trim()
+          .toLowerCase()
+      ];
+    if (!mig)
+      throw new ToolError(
+        `migration inconnue « ${framework} ». Disponibles : ${Object.keys(MIGRATORS).join(", ")}`,
+      );
+    if (!mig.supports(eco))
+      throw new ToolError(
+        `${mig.label} n'est pas applicable au dossier « ${eco.where} » (projet ${mig.id} non détecté)`,
+      );
+    if (!eco.hasDeps())
+      throw new ToolError(
+        "dépendances non installées (node_modules absent) : installe-les d'abord",
+      );
+    // valeur brute validée (cleanVersion couperait « 22; … » au premier séparateur et masquerait l'anomalie)
+    const target = String(target_version ?? "")
+      .trim()
+      .replace(/^v/i, "");
+    if (!/^\d+(\.\d+){0,2}$/.test(target))
+      throw new ToolError(`version cible invalide : ${target_version}`);
+    const from = await this.installedVersion(eco, mig.anchor);
+    if (!from)
+      throw new ToolError(`${mig.anchor} n'est pas installé : rien à migrer`);
+    const plan = mig.plan(from, target);
+    if (!plan.length)
+      return `${mig.anchor} est déjà en ${from} (cible ${target}) : rien à migrer.`;
+    if (/^\d+\.\d+\.\d+/.test(target)) {
+      const published = await this.versionsOf(eco, mig.anchor);
+      if (!published?.some((v) => cleanVersion(v) === target))
+        throw new ToolError(
+          `${mig.anchor}@${target} introuvable dans le registre : migration non tentée`,
+        );
+    }
+    const before = snapshot(this.root);
+    const progress = [];
+    const r = await runMigration(eco, mig, {
+      from,
+      target,
+      onProgress: (s) => progress.push(s),
+    });
+    // les tests sont protégés : une migration qui les réécrit n'est pas acceptée telle quelle
+    const restored = restoreMatching(this.root, before, isTestPath);
+    const to = r.ok ? r.reached : from;
+    this.upgrades.push({
+      ecosystem: eco.where,
+      package: mig.anchor,
+      from,
+      to: r.ok ? to : target,
+      ok: r.ok,
+    });
+    this.log("tool", "framework_migrate", {
+      ecosystem: eco.where,
+      framework: mig.id,
+      from,
+      target,
+      ok: r.ok,
+      steps: r.steps.map((s) => ({
+        major: s.major,
+        ok: s.ok,
+        forced: s.forced,
+      })),
+      testsRestored: restored,
+    });
+    if (!r.ok) {
+      restoreFiles(this.root, before);
+      await eco.run(eco.checks()[0].argv); // resynchronise node_modules avec le manifeste restauré
+      return `ÉCHEC : ${mig.tool} a échoué (${mig.anchor} ${from} -> ${target}) ; tout a été remis en l'état.\n${this.trunc(r.output, "tail")}`;
+    }
+    const notes = [
+      `étapes : ${r.steps.map((s) => `${s.major}${s.forced ? " (--force)" : ""}`).join(" → ")}`,
+      restored.length
+        ? `${restored.length} fichier(s) de tests réécrit(s) par la migration ont été remis en l'état (tests protégés) : ${restored.slice(0, 5).join(", ")}${restored.length > 5 ? "…" : ""}`
+        : "",
+    ].filter(Boolean);
+    return `OK : ${mig.tool} ${mig.anchor} ${from} -> ${to} (${eco.label}).\n${notes.join("\n")}\n${this.trunc(r.output, "tail")}\nLance run_checks pour vérifier.`;
   }
 
   async package_versions({ package: name, ecosystem }) {
