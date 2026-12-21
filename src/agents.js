@@ -1,9 +1,9 @@
 // Agents LLM (repris de PatchPilot, généralisés à tous les écosystèmes) : planificateur, codeur ReAct borné,
 // relecteur, distillation des recettes de migration.
-import { extractJson, LLMError } from './llm.js';
-import { stableVersions } from './registry.js';
-import { toolSchemas } from './workspace.js';
-import { cleanVersion, compareVersions, gt, gte, lt } from './versions.js';
+import { extractJson, LLMError } from "./llm.js";
+import { stableVersions } from "./registry.js";
+import { toolSchemas } from "./workspace.js";
+import { cleanVersion, compareVersions, gt, gte, lt } from "./versions.js";
 
 // =============================================================================================== prompts
 
@@ -16,14 +16,15 @@ export const SECURITY_RULES = `Règles de sécurité NON NÉGOCIABLES :
 
 export function coderSystem({ ecoLabels, mode }) {
   const versionRule =
-    mode === 'repair'
-      ? 'upgrade_package accepte toute version publiée (montée ou descente) pour résoudre un conflit.'
-      : 'upgrade_package refuse les descentes de version : on corrige vers le haut.';
+    mode === "repair"
+      ? "upgrade_package accepte toute version publiée (montée ou descente) pour résoudre un conflit."
+      : "upgrade_package refuse les descentes de version : on corrige vers le haut.";
   return `Tu es l'agent CODEUR de bumpr. Tu corriges des problèmes de dépendances dans un projet (${ecoLabels}), uniquement via les outils fournis.
 
 Méthode :
 1. Lis le problème et l'état des vérifications donnés ci-dessous.
-2. Si une version cible est indiquée et pas encore appliquée : upgrade_package.
+2. Si une version cible est indiquée et pas encore appliquée : upgrade_package. Si plusieurs paquets doivent bouger ensemble (famille comme @angular/*, @nestjs/*, ou un paquet et la dépendance paire qu'il exige — erreur ERESOLVE « peer … from … »), utilise UNE SEULE fois upgrade_packages avec toute la liste : les monter un par un échoue toujours.
+   Si l'installation (install) échoue, c'est la PREMIÈRE chose à corriger : build et tests ne peuvent pas passer avant. Ne relance jamais un appel identique à un appel qui a échoué.
 3. run_checks. En cas d'échec, trouve la cause : message d'erreur, code concerné (search_code, read_file), versions disponibles (package_versions), notes de migration du paquet (package_docs).
 4. Corrige avec edit_file (petits remplacements exacts, recopie le texte sans les numéros de ligne) ou write_file. Tu peux modifier le code et les manifestes (package.json, pyproject.toml, Cargo.toml…), jamais les fichiers de verrouillage ni les tests. ${versionRule}
 5. run_checks jusqu'au succès. Une vérification déjà en échec avant toute modification et sans lien avec ton problème peut rester en échec.
@@ -37,7 +38,8 @@ Quand c'est terminé (ou impossible), réponds SANS appeler d'outil, avec unique
 export const PLANNER_SYSTEM = `Tu es l'agent PLANIFICATEUR de bumpr. À partir d'un audit des dépendances (tous écosystèmes), tu produis un plan de remédiation typé.
 
 Règles :
-- Une étape par problème. Pour une faille avec fix_via, l'étape porte sur fix_via.package à la version fix_via.version.
+- Une étape par problème. Pour une faille avec fix_via, l'étape porte sur fix_via.package à la version fix_via.version (jamais sur le paquet vulnérable lui-même ; ses candidate_versions sont celles de fix_via.package). Plusieurs failles avec le même fix_via.package : UNE seule étape pour ce paquet.
+- Jamais de descente : target_version doit être supérieure à la version installée.
 - action "upgrade" : target_version DOIT être l'une des candidate_versions du problème. Privilégie la plus petite version qui corrige (moins de changements cassants), sauf pour kind "outdated" où la cible est la dernière version stable.
 - action "escalate" : uniquement si fix_available est false ou si candidate_versions est vide ; target_version = "".
 - ecosystem : recopie exactement le champ ecosystem du problème.
@@ -58,67 +60,129 @@ Exemple : "axios 0.x -> 1.x : axios.get(url).then(r => r.data) inchangé ; Cance
 N'inclus aucun détail propre au projet (noms de fonctions de l'application). Réponds uniquement en JSON.`;
 
 export const PLAN_SCHEMA = {
-  type: 'object',
+  type: "object",
   properties: {
     steps: {
-      type: 'array',
+      type: "array",
       items: {
-        type: 'object',
+        type: "object",
         properties: {
-          ecosystem: { type: 'string' },
-          package: { type: 'string' },
-          action: { type: 'string', enum: ['upgrade', 'escalate'] },
-          target_version: { type: 'string' },
-          reason: { type: 'string' },
+          ecosystem: { type: "string" },
+          package: { type: "string" },
+          action: { type: "string", enum: ["upgrade", "escalate"] },
+          target_version: { type: "string" },
+          reason: { type: "string" },
         },
-        required: ['ecosystem', 'package', 'action', 'target_version', 'reason'],
+        required: [
+          "ecosystem",
+          "package",
+          "action",
+          "target_version",
+          "reason",
+        ],
       },
     },
-    rationale: { type: 'string' },
+    rationale: { type: "string" },
   },
-  required: ['steps', 'rationale'],
+  required: ["steps", "rationale"],
 };
 
 export const REVIEW_SCHEMA = {
-  type: 'object',
-  properties: { approve: { type: 'boolean' }, issues: { type: 'array', items: { type: 'string' } }, summary: { type: 'string' } },
-  required: ['approve', 'issues', 'summary'],
+  type: "object",
+  properties: {
+    approve: { type: "boolean" },
+    issues: { type: "array", items: { type: "string" } },
+    summary: { type: "string" },
+  },
+  required: ["approve", "issues", "summary"],
 };
 
 export const DISTILL_SCHEMA = {
-  type: 'object',
+  type: "object",
   properties: {
     recipes: {
-      type: 'array',
+      type: "array",
       items: {
-        type: 'object',
-        properties: { package: { type: 'string' }, rules: { type: 'array', items: { type: 'string' } } },
-        required: ['package', 'rules'],
+        type: "object",
+        properties: {
+          package: { type: "string" },
+          rules: { type: "array", items: { type: "string" } },
+        },
+        required: ["package", "rules"],
       },
     },
   },
-  required: ['recipes'],
+  required: ["recipes"],
 };
 
 // =============================================================================================== boucle ReAct
 
 const shortArgs = (args) =>
-  Object.fromEntries(Object.entries(args || {}).map(([k, v]) => [k, typeof v === 'string' && v.length > 200 ? v.slice(0, 200) + '…' : v]));
+  Object.fromEntries(
+    Object.entries(args || {}).map(([k, v]) => [
+      k,
+      typeof v === "string" && v.length > 200 ? v.slice(0, 200) + "…" : v,
+    ]),
+  );
 
 /**
  * Boucle ReAct bornée : le modèle alterne appels d'outils et observations.
  * Garde-fous : budget de tours, détection d'actions répétées, observations tronquées,
  * une relance si le modèle s'arrête sans JSON final.
  */
+const MUTATING_TOOLS = new Set([
+  "upgrade_package",
+  "upgrade_packages",
+  "edit_file",
+  "write_file",
+]);
+
+/** Signature normalisée d'un appel : ordre des clés, espaces et préfixes de version (^, ~, v) ignorés. */
+export function callSignature(name, args = {}) {
+  const norm = (k, v) => {
+    let s = String(v ?? "").trim();
+    if (k === "version") s = cleanVersion(s);
+    if (k === "packages")
+      s = s
+        .split(/[,\n;]+/)
+        .map((x) => x.trim().replace(/@[\^~=v]+(?=\d)/, "@"))
+        .filter(Boolean)
+        .sort()
+        .join(",");
+    return s;
+  };
+  const keys = Object.keys(args || {})
+    .filter((k) => k !== "ecosystem")
+    .sort();
+  return `${name}(${keys.map((k) => `${k}=${norm(k, args[k])}`).join("|")})`;
+}
+
 export async function runReact(
   llm,
   ws,
-  { system, user, role, allowed, maxSteps, log = () => {}, onTool = () => {}, notes = '', verify = null, maxVerify = 3 },
+  {
+    system,
+    user,
+    role,
+    allowed,
+    maxSteps,
+    log = () => {},
+    onTool = () => {},
+    onResult = () => {},
+    notes = "",
+    verify = null,
+    maxVerify = 3,
+  },
 ) {
+  // anti-boucle : un appel qui modifie le projet et a échoué n'est pas relancé à l'identique ;
+  // après MAX_REFUSALS refus, l'agent est arrêté.
+  const failedCalls = new Map();
+  let refusals = 0;
+  const MAX_REFUSALS = 3;
   let verifyRounds = 0;
   const messages = [
-    { role: 'system', content: system },
-    { role: 'user', content: user },
+    { role: "system", content: system },
+    { role: "user", content: user },
   ];
   const tools = toolSchemas(allowed);
   let signatures = [];
@@ -127,29 +191,79 @@ export async function runReact(
   for (let step = 1; step <= maxSteps; step++) {
     let resp;
     try {
-      resp = await llm.chat(messages, { role, tools, notes: `${notes} step=${step}` });
+      resp = await llm.chat(messages, {
+        role,
+        tools,
+        notes: `${notes} step=${step}`,
+      });
     } catch (err) {
-      log(role, 'llm_failure', { step, error: err.message });
-      return { final: null, steps: step, toolCalls, error: err.message, exhausted: false };
+      log(role, "llm_failure", { step, error: err.message });
+      return {
+        final: null,
+        steps: step,
+        toolCalls,
+        error: err.message,
+        exhausted: false,
+      };
     }
     messages.push(resp.assistantMessage());
     if (resp.toolCalls.length) {
       for (const call of resp.toolCalls) {
-        const name = call.function?.name || '';
+        const name = call.function?.name || "";
         let args = call.function?.arguments || {};
-        if (typeof args === 'string') args = extractJson(args) || {};
+        if (typeof args === "string") args = extractJson(args) || {};
         toolCalls++;
         onTool(name, args);
-        log(role, 'tool_call', { step, tool: name, arguments: shortArgs(args) });
-        let result = await ws.call(name, args, allowed);
-        if (result.length > ws.cfg.outputChars + 400) result = result.slice(0, ws.cfg.outputChars) + '\n[… tronqué]';
-        log(role, 'tool_result', { step, tool: name, ok: !result.startsWith('ERREUR'), result: result.slice(0, 1500) });
-        messages.push({ role: 'tool', content: result, tool_name: name });
+        log(role, "tool_call", {
+          step,
+          tool: name,
+          arguments: shortArgs(args),
+        });
+        const sig = callSignature(name, args);
+        let result;
+        if (failedCalls.has(sig)) {
+          refusals++;
+          result =
+            `ERREUR : appel identique déjà tenté, il avait échoué :\n${failedCalls.get(sig).slice(0, 600)}\n` +
+            "Ne le refais pas. Change d'approche (upgrade_packages pour monter ensemble des paquets liés, autre version, lecture de l'erreur) ou termine avec status \"blocked\".";
+          log(role, "loop_guard", { step, tool: name, refusals });
+        } else {
+          result = await ws.call(name, args, allowed);
+          if (MUTATING_TOOLS.has(name)) {
+            // le projet a changé : un appel qui échouait avant peut réussir maintenant
+            if (/^(ERREUR|ÉCHEC)/.test(result)) failedCalls.set(sig, result);
+            else failedCalls.clear();
+          }
+        }
+        onResult(name, args, result);
+        if (result.length > ws.cfg.outputChars + 400)
+          result = result.slice(0, ws.cfg.outputChars) + "\n[… tronqué]";
+        log(role, "tool_result", {
+          step,
+          tool: name,
+          ok: !result.startsWith("ERREUR"),
+          result: result.slice(0, 1500),
+        });
+        messages.push({ role: "tool", content: result, tool_name: name });
         signatures = [...signatures, name + JSON.stringify(args)].slice(-3);
       }
+      if (refusals >= MAX_REFUSALS) {
+        log(role, "loop_stop", { step, refusals });
+        return {
+          final: null,
+          steps: step,
+          toolCalls,
+          error: "l'agent répète des actions qui ont déjà échoué",
+          exhausted: false,
+        };
+      }
       if (signatures.length === 3 && new Set(signatures).size === 1) {
-        log(role, 'loop_guard', { step });
-        messages.push({ role: 'user', content: "Tu répètes exactement la même action. Change d'approche ou termine avec le JSON final." });
+        log(role, "loop_guard", { step });
+        messages.push({
+          role: "user",
+          content:
+            "Tu répètes exactement la même action. Change d'approche ou termine avec le JSON final.",
+        });
         signatures = [];
       }
       continue;
@@ -157,27 +271,42 @@ export async function runReact(
     const final = extractJson(resp.content);
     if (!final && !nudged && step < maxSteps) {
       nudged = true;
-      messages.push({ role: 'user', content: 'Si tu as terminé, réponds uniquement avec le JSON final demandé. Sinon, appelle un outil.' });
+      messages.push({
+        role: "user",
+        content:
+          "Si tu as terminé, réponds uniquement avec le JSON final demandé. Sinon, appelle un outil.",
+      });
       continue;
     }
     // Vérification forcée : un « done » n'est accepté que si les vérifications passent réellement.
-    if (verify && final?.status !== 'blocked' && verifyRounds < maxVerify && step < maxSteps) {
+    if (
+      verify &&
+      final?.status !== "blocked" &&
+      verifyRounds < maxVerify &&
+      step < maxSteps
+    ) {
       const v = await verify();
-      log(role, 'verify', { step, ok: v.ok });
+      log(role, "verify", { step, ok: v.ok });
       if (!v.ok) {
         verifyRounds++;
-        onTool('(vérification automatique : encore en échec)', {});
+        onTool("(vérification automatique : encore en échec)", {});
         messages.push({
-          role: 'user',
+          role: "user",
           content: `Vérification automatique : ÉCHEC, ce n'est pas terminé.\n${v.text}\n\nCorrige la cause (remplace l'API disparue par son équivalent, ne supprime aucune fonctionnalité, ne touche pas aux tests), puis réponds avec le JSON final.`,
         });
         continue;
       }
     }
-    log(role, 'agent_final', { step, final, raw: resp.content.slice(0, 800) });
-    return { final, raw: resp.content, steps: step, toolCalls, exhausted: false };
+    log(role, "agent_final", { step, final, raw: resp.content.slice(0, 800) });
+    return {
+      final,
+      raw: resp.content,
+      steps: step,
+      toolCalls,
+      exhausted: false,
+    };
   }
-  log(role, 'budget_exhausted', { maxSteps });
+  log(role, "budget_exhausted", { maxSteps });
   return { final: null, steps: maxSteps, toolCalls, exhausted: true };
 }
 
@@ -187,8 +316,12 @@ export async function runReact(
 export function candidateVersions(problem, published) {
   if (!published) return problem.minFix ? [problem.minFix] : [];
   const floor = problem.fixVia?.version || problem.minFix || null;
-  let list = stableVersions(published, problem.installed).filter((v) => (!problem.installed || gt(v, problem.installed)) && (!floor || gte(v, floor)));
-  if (problem.kind === 'outdated') list = list.slice(-3);
+  let list = stableVersions(published, problem.installed).filter(
+    (v) =>
+      (!problem.installed || gt(v, problem.installed)) &&
+      (!floor || gte(v, floor)),
+  );
+  if (problem.kind === "outdated") list = list.slice(-3);
   return list
     .slice(0, 8)
     .concat(list.length > 8 ? list.slice(-2) : [])
@@ -208,7 +341,9 @@ export function compactProblems(problems) {
       summary: p.summary,
       fix_available: p.fixAvailable,
       min_fix: p.minFix,
-      fix_via: p.fixVia ? { package: p.fixVia.package, version: p.fixVia.version } : null,
+      fix_via: p.fixVia
+        ? { package: p.fixVia.package, version: p.fixVia.version }
+        : null,
       candidate_versions: p.candidates,
     })),
     null,
@@ -216,16 +351,28 @@ export function compactProblems(problems) {
   );
 }
 
-export async function planRemediation(llm, problems, hints = [], errors = null) {
-  let user = 'Problèmes de dépendances du projet :\n' + compactProblems(problems);
-  if (hints.length) user += '\n\nRecettes de migration mémorisées (projets précédents) :\n' + hints.map((h) => `- ${h}`).join('\n');
-  if (errors?.length) user += '\n\nTon plan précédent a été REJETÉ par le validateur pour ces raisons, corrige-le :\n' + errors.map((e) => `- ${e}`).join('\n');
+export async function planRemediation(
+  llm,
+  problems,
+  hints = [],
+  errors = null,
+) {
+  let user =
+    "Problèmes de dépendances du projet :\n" + compactProblems(problems);
+  if (hints.length)
+    user +=
+      "\n\nRecettes de migration mémorisées (projets précédents) :\n" +
+      hints.map((h) => `- ${h}`).join("\n");
+  if (errors?.length)
+    user +=
+      "\n\nTon plan précédent a été REJETÉ par le validateur pour ces raisons, corrige-le :\n" +
+      errors.map((e) => `- ${e}`).join("\n");
   return llm.chatJson(
     [
-      { role: 'system', content: PLANNER_SYSTEM },
-      { role: 'user', content: user },
+      { role: "system", content: PLANNER_SYSTEM },
+      { role: "user", content: user },
     ],
-    { role: 'planner', schema: PLAN_SCHEMA, notes: errors ? 'replan' : 'plan' },
+    { role: "planner", schema: PLAN_SCHEMA, notes: errors ? "replan" : "plan" },
   );
 }
 
@@ -235,63 +382,119 @@ const keyOf = (where, pkg) => `${where}::${String(pkg).toLowerCase()}`;
 export function validatePlan(plan, problems) {
   const errors = [];
   const steps = plan?.steps;
-  if (!Array.isArray(steps) || !steps.length) return ['le plan ne contient aucune étape'];
+  if (!Array.isArray(steps) || !steps.length)
+    return ["le plan ne contient aucune étape"];
   const byKey = new Map();
   for (const p of problems) {
     byKey.set(keyOf(p.where, p.package), p);
-    if (p.fixVia) byKey.set(keyOf(p.where, p.fixVia.package), byKey.get(keyOf(p.where, p.fixVia.package)) || p);
+    if (p.fixVia)
+      byKey.set(
+        keyOf(p.where, p.fixVia.package),
+        byKey.get(keyOf(p.where, p.fixVia.package)) || p,
+      );
   }
   const covered = new Set();
   const seen = new Set();
   steps.forEach((s, idx) => {
     const i = idx + 1;
     const where =
-      String(s.ecosystem || '')
+      String(s.ecosystem || "")
         .trim()
-        .replace(/^\.\//, '') || '.';
-    const pkg = String(s.package || '').trim();
+        .replace(/^\.\//, "") || ".";
+    const pkg = String(s.package || "").trim();
     const target = cleanVersion(s.target_version);
     let p = byKey.get(keyOf(where, pkg));
     if (!p) {
-      const sameName = problems.filter((x) => x.package.toLowerCase() === pkg.toLowerCase() || x.fixVia?.package?.toLowerCase() === pkg.toLowerCase());
+      const sameName = problems.filter(
+        (x) =>
+          x.package.toLowerCase() === pkg.toLowerCase() ||
+          x.fixVia?.package?.toLowerCase() === pkg.toLowerCase(),
+      );
       if (sameName.length === 1) p = sameName[0];
     }
     if (!p) {
-      errors.push(`étape ${i} : '${pkg}' (${where}) ne correspond à aucun problème de l'audit`);
+      errors.push(
+        `étape ${i} : '${pkg}' (${where}) ne correspond à aucun problème de l'audit`,
+      );
       return;
     }
     const k = keyOf(p.where, pkg);
-    if (seen.has(k)) errors.push(`étape ${i} : '${pkg}' apparaît plusieurs fois`);
+    if (seen.has(k))
+      errors.push(`étape ${i} : '${pkg}' apparaît plusieurs fois`);
     seen.add(k);
-    if (s.action === 'escalate') {
+    if (s.action === "escalate") {
       if (p.fixAvailable && p.candidates.length)
-        errors.push(`étape ${i} : escalade injustifiée pour ${pkg}, versions correctives disponibles ${p.candidates.join(', ')}`);
+        errors.push(
+          `étape ${i} : escalade injustifiée pour ${pkg}, versions correctives disponibles ${p.candidates.join(", ")}`,
+        );
       else covered.add(p.id);
       return;
     }
-    if (s.action !== 'upgrade') {
-      errors.push(`étape ${i} : action inconnue '${s.action}' (autorisées : upgrade, escalate)`);
+    if (s.action !== "upgrade") {
+      errors.push(
+        `étape ${i} : action inconnue '${s.action}' (autorisées : upgrade, escalate)`,
+      );
       return;
     }
-    const via = p.fixVia && p.fixVia.package.toLowerCase() === pkg.toLowerCase() && p.fixVia.package !== p.package;
+    const via =
+      p.fixVia &&
+      p.fixVia.package.toLowerCase() === pkg.toLowerCase() &&
+      p.fixVia.package !== p.package;
+    // faille corrigée via un paquet parent : l'étape doit porter sur le parent (les candidats sont SES versions)
+    if (
+      p.fixVia &&
+      !via &&
+      p.fixVia.package.toLowerCase() !== p.package.toLowerCase()
+    ) {
+      errors.push(
+        `étape ${i} : ${pkg} se corrige via ${p.fixVia.package}@${p.fixVia.version} ; l'étape doit porter sur ${p.fixVia.package} (et non ${pkg}@${target})`,
+      );
+      return;
+    }
+    // jamais de descente de version pour une faille ou une obsolescence
+    if (!via && p.installed && target && !gt(target, p.installed)) {
+      errors.push(
+        `étape ${i} : ${pkg}@${target} n'est pas une montée (installé : ${p.installed})`,
+      );
+      return;
+    }
     if (via) {
-      if (lt(target, p.fixVia.version)) errors.push(`étape ${i} : ${pkg}@${target} est inférieure au correctif ${pkg}@${p.fixVia.version}`);
-      else covered.add(p.id);
+      if (lt(target, p.fixVia.version))
+        errors.push(
+          `étape ${i} : ${pkg}@${target} est inférieure au correctif ${pkg}@${p.fixVia.version}`,
+        );
+      else
+        // une seule montée du parent couvre toutes les failles corrigées par ce même parent
+        for (const q of problems)
+          if (
+            q.where === p.where &&
+            q.fixVia?.package?.toLowerCase() === pkg.toLowerCase() &&
+            !lt(target, q.fixVia.version)
+          )
+            covered.add(q.id);
       return;
     }
     if (p.candidates.length && !p.candidates.includes(target)) {
-      errors.push(`étape ${i} : ${pkg}@${target} n'est pas une version candidate ; choisir parmi ${p.candidates.join(', ')}`);
+      errors.push(
+        `étape ${i} : ${pkg}@${target} n'est pas une version candidate ; choisir parmi ${p.candidates.join(", ")}`,
+      );
       return;
     }
     if (!p.candidates.length && p.minFix && lt(target, p.minFix)) {
-      errors.push(`étape ${i} : ${pkg}@${target} est inférieure à la version corrigée ${p.minFix}`);
+      errors.push(
+        `étape ${i} : ${pkg}@${target} est inférieure à la version corrigée ${p.minFix}`,
+      );
       return;
     }
     covered.add(p.id);
   });
-  const missing = problems.filter((p) => !covered.has(p.id)).map((p) => `${p.package} (${p.where})`);
-  if (missing.length && !errors.length) errors.push(`problèmes non traités : ${missing.join(', ')}`);
-  else if (missing.length) errors.push(`problèmes non traités : ${missing.join(', ')}`);
+  const missing = problems
+    .filter((p) => !covered.has(p.id))
+    .map((p) => `${p.package} (${p.where})`);
+  if (missing.length && !errors.length)
+    errors.push(`problèmes non traités : ${missing.join(", ")}`);
+  else if (missing.length)
+    errors.push(`problèmes non traités : ${missing.join(", ")}`);
   return errors;
 }
 
@@ -299,14 +502,17 @@ export function validatePlan(plan, problems) {
 export function fallbackPlan(problems) {
   const steps = [];
   const seen = new Set();
-  const order = [...problems].sort((a, b) => Number(b.direct === true) - Number(a.direct === true));
+  const order = [...problems].sort(
+    (a, b) => Number(b.direct === true) - Number(a.direct === true),
+  );
   for (const p of order) {
     let pkg = p.package;
-    let target = '';
+    let target = "";
     if (p.fixVia) {
       pkg = p.fixVia.package;
       target = p.fixVia.version;
-    } else if (p.candidates.length) target = p.kind === 'outdated' ? p.candidates.at(-1) : p.candidates[0];
+    } else if (p.candidates.length)
+      target = p.kind === "outdated" ? p.candidates.at(-1) : p.candidates[0];
     else if (p.minFix && p.fixAvailable) target = p.minFix;
     const k = keyOf(p.where, pkg);
     if (seen.has(k)) continue;
@@ -316,57 +522,83 @@ export function fallbackPlan(problems) {
         ? {
             ecosystem: p.where,
             package: pkg,
-            action: 'upgrade',
+            action: "upgrade",
             target_version: target,
-            reason: p.kind === 'outdated' ? 'dernière version stable' : 'plus petite version corrective publiée',
+            reason:
+              p.kind === "outdated"
+                ? "dernière version stable"
+                : "plus petite version corrective publiée",
           }
-        : { ecosystem: p.where, package: pkg, action: 'escalate', target_version: '', reason: 'aucune version corrigée publiée' },
+        : {
+            ecosystem: p.where,
+            package: pkg,
+            action: "escalate",
+            target_version: "",
+            reason: "aucune version corrigée publiée",
+          },
     );
   }
-  steps.sort((a, b) => compareVersions(a.action === 'escalate' ? '1' : '0', b.action === 'escalate' ? '1' : '0'));
-  return { steps, rationale: 'plan déterministe de secours (plus petite version corrective)' };
+  steps.sort((a, b) =>
+    compareVersions(
+      a.action === "escalate" ? "1" : "0",
+      b.action === "escalate" ? "1" : "0",
+    ),
+  );
+  return {
+    steps,
+    rationale: "plan déterministe de secours (plus petite version corrective)",
+  };
 }
 
 // =============================================================================================== relecture et mémoire
 
-export async function reviewPatch(llm, { problems, steps, patch, guardSummary }) {
+export async function reviewPatch(
+  llm,
+  { problems, steps, patch, guardSummary },
+) {
   const user = [
-    'Problèmes traités :',
+    "Problèmes traités :",
     compactProblems(problems),
-    '\nÉtapes exécutées :',
+    "\nÉtapes exécutées :",
     JSON.stringify(steps, null, 1),
     `\nContrôles automatiques : TOUS RÉUSSIS (${guardSummary}).`,
-    '\nDiff (fichiers de verrouillage résumés) :',
-    patch.length > 7000 ? patch.slice(0, 7000) + '\n[… diff tronqué]' : patch,
-  ].join('\n');
+    "\nDiff (fichiers de verrouillage résumés) :",
+    patch.length > 7000 ? patch.slice(0, 7000) + "\n[… diff tronqué]" : patch,
+  ].join("\n");
   const data = await llm.chatJson(
     [
-      { role: 'system', content: REVIEWER_SYSTEM },
-      { role: 'user', content: user },
+      { role: "system", content: REVIEWER_SYSTEM },
+      { role: "user", content: user },
     ],
-    { role: 'reviewer', schema: REVIEW_SCHEMA, notes: 'review' },
+    { role: "reviewer", schema: REVIEW_SCHEMA, notes: "review" },
   );
-  return { approve: Boolean(data.approve), issues: (data.issues || []).map(String).filter(Boolean), summary: String(data.summary || '') };
+  return {
+    approve: Boolean(data.approve),
+    issues: (data.issues || []).map(String).filter(Boolean),
+    summary: String(data.summary || ""),
+  };
 }
 
 export async function distillRecipes(llm, upgrades, patch) {
   const user =
-    'Migrations effectuées :\n' +
-    upgrades.map((u) => `- ${u.package} ${u.from || '?'} -> ${u.to}`).join('\n') +
-    '\n\nDiff validé :\n' +
-    (patch.length > 5000 ? patch.slice(0, 5000) + '\n[… tronqué]' : patch) +
+    "Migrations effectuées :\n" +
+    upgrades
+      .map((u) => `- ${u.package} ${u.from || "?"} -> ${u.to}`)
+      .join("\n") +
+    "\n\nDiff validé :\n" +
+    (patch.length > 5000 ? patch.slice(0, 5000) + "\n[… tronqué]" : patch) +
     '\n\nRéponds avec {"recipes": [{"package": ..., "rules": [...]}]} (3 règles maximum par paquet ; liste vide si aucune modification de code n\'a été nécessaire).';
   try {
     const data = await llm.chatJson(
       [
-        { role: 'system', content: DISTILL_SYSTEM },
-        { role: 'user', content: user },
+        { role: "system", content: DISTILL_SYSTEM },
+        { role: "user", content: user },
       ],
-      { role: 'memory', schema: DISTILL_SCHEMA, notes: 'distill' },
+      { role: "memory", schema: DISTILL_SCHEMA, notes: "distill" },
     );
     const out = {};
     for (const item of data.recipes || []) {
-      const pkg = String(item.package || '').toLowerCase();
+      const pkg = String(item.package || "").toLowerCase();
       const rules = (item.rules || []).map(String).filter((r) => r.trim());
       if (pkg && rules.length) out[pkg] = rules.slice(0, 3);
     }

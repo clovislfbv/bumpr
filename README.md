@@ -44,6 +44,32 @@ Codes de sortie : `0` corrigé ou rien à faire · `2` partiel ou escalade · `3
 
 Les monorepos sont parcourus sur deux niveaux (ex. `frontend/` en npm + `backend/` en pip). Si l'outil d'un écosystème est absent de la machine, bumpr se limite à l'audit de cet écosystème.
 
+### Expo (React Native)
+
+Un `package.json` qui dépend de `expo` est traité comme un projet **Expo** (libellé « Expo SDK 52 · npm ») :
+
+- **Vérifications** : `expo install --check` (versions compatibles avec le SDK), `expo-doctor` (désactivable : `--no-expo-doctor`), `tsc --noEmit` s'il y a un `tsconfig.json`, les tests en une seule passe, et en option `expo export --platform <web|android|ios>` (`--expo-export`).
+- **Montées de version** : via `expo install paquet@version`. Une version hors de la plage imposée par le SDK (`bundledNativeModules.json`) est refusée.
+- **Changement de SDK** : refusé par défaut ; avec `--expo-sdk-upgrade`, bumpr installe la nouvelle version de `expo` puis lance `expo install --fix`.
+- **Dossiers `android/` et `ios/`** : ignorés (pas détectés comme projets Gradle/CocoaPods). S'ils sont versionnés (workflow « bare »), une note signale que leurs dépendances natives ne sont pas gérées.
+
+Variables : `BUMPR_EXPO_DOCTOR=false`, `BUMPR_EXPO_EXPORT=web`, `BUMPR_EXPO_SDK_UPGRADE=true`.
+
+### Installation cassée (conflits `ERESOLVE`)
+
+Si `install` échoue au départ, bumpr la répare **avant tout le reste**, sans modèle :
+
+1. lecture de l'erreur npm (qui exige quoi, de quel paquet) ;
+2. les familles de paquets liés (`@angular/*`, `@nestjs/*`, `@storybook/*`, `nx`, `vitest`, `react`/`react-dom`, `vue`) sont alignées ensemble sur la même version ; `@angular/cdk` et `material` restent à part ;
+3. une dépendance paire hors plage est corrigée en montant le paquet exigé, ou le paquet qui l'exige ;
+4. une seule installation par tour, jusqu'à 6 tours ;
+5. en dernier recours, le verrou est régénéré (`--no-lock-regen` ou `BUMPR_LOCK_REGEN=false` pour l'interdire) ;
+6. si rien ne marche, `package.json` et le verrou sont remis en l'état, et bumpr s'arrête avec le conflit expliqué au lieu d'enchaîner les montées.
+
+Désactivation complète : `BUMPR_REPAIR_INSTALL=false`.
+
+Autres garde-fous : build et tests ne sont pas lancés si l'installation échoue ; une étape n'est jamais « réussie » tant que l'installation échoue ; le plan est refusé s'il propose une descente de version ou la version du paquet parent pour un paquet vulnérable ; l'agent dispose de `upgrade_packages` (montée groupée en une seule installation) et n'a pas le droit de répéter un appel qui vient d'échouer.
+
 ## Déroulé
 
 1. **État initial** : installation, `build`, `typecheck` et `test` (déduits du projet). Un `.venv` est créé si besoin.
